@@ -1,0 +1,72 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Cleanly erase all persistent open-t23-dual user settings, keys, and runtime secrets
+# without touching factory mtd5 PCAM NVS.
+export PATH=/system/system/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+SD_MNT=/mnt/sd
+SD_PERSIST=$SD_MNT/.open-t23-dual/persist
+
+# Mark factory reset in progress BEFORE stopping daemons so no TERM trap or persist_sync can re-save settings
+mkdir -p /run/t23
+: > /run/t23/factory_reset_in_progress
+
+# Stop supervisors and KILL t23-netmgr immediately (-9) so its TERM trap cannot re-sync secrets back to flash/SD
+/usr/sbin/t23-supervise stop-ota >/dev/null 2>&1 || true
+killall -9 t23-netmgr 2>/dev/null || true
+killall dropbear cctv-fusslink wpa_supplicant udhcpc cctv-tlsd cctv-mediad 2>/dev/null || true
+i=0
+while [ "$i" -lt 3 ] && pidof t23-netmgr >/dev/null 2>&1; do
+  killall -9 t23-netmgr 2>/dev/null || true
+  sleep 1
+  i=$((i + 1))
+done
+rm -rf /run/t23/persist.lock 2>/dev/null || true
+
+# Mount MicroSD if present and not yet mounted so SD-persisted secrets are also erased
+mkdir -p "$SD_MNT"
+if ! grep -q " $SD_MNT " /proc/mounts 2>/dev/null; then
+  for dev in /dev/mmcblk0p1 /dev/mmcblk0; do
+    [ -b "$dev" ] || continue
+    for fs in exfat vfat; do
+      mount -t "$fs" -o rw,noexec,nosuid,nodev "$dev" "$SD_MNT" 2>/dev/null && break 2
+    done
+  done
+fi
+
+# Wipe entire persisted config directories (including dotfiles, ssh/, tls/, wpa.conf, camera.conf, hw.conf)
+rm -rf /mnt/persist/cctv
+mkdir -p /mnt/persist/cctv
+chmod 700 /mnt/persist/cctv
+
+# Erase on-board SPI NOR A/B persistence slots (mtd5 +0x10000 & +0x30000) back to 0xFF; factory PCAM is NEVER touched
+if [ -x /usr/sbin/t23-persist ]; then
+  if ! /usr/sbin/t23-persist erase >/dev/null 2>&1; then
+    echo "[factory-reset] ERROR: failed to erase SPI NOR persist slots" >&2
+    exit 1
+  fi
+fi
+
+if [ -e "$SD_PERSIST" ]; then
+  rm -rf "$SD_PERSIST"
+  if [ -e "$SD_PERSIST" ]; then
+    echo "[factory-reset] ERROR: failed to erase $SD_PERSIST" >&2
+    exit 1
+  fi
+fi
+
+# Scrub runtime secret, credential, SSH, PTZ, hardware, and network state files
+rm -rf /run/net /run/fusslink
+rm -f /tmp/cctv-ca.crt /tmp/wpa* /tmp/net_* /tmp/gateway /tmp/dns /tmp/resolv.conf \
+      /tmp/ssh_state /tmp/cctv-ssh-confirm /tmp/scan_done \
+      /var/run/ssh_keys.seen /var/run/ssh_keys.seen.new /var/run/dropbear.pid /var/run/udhcpc.pid \
+      /run/cctv-media.secret /run/cctv_peer.key /run/cctv-mediad.off \
+      /run/t23/wifi_announced /run/t23/sd_persist_loaded /run/t23/flash_persist_loaded \
+      /run/t23/ptz_state.conf /run/t23/hw.state /run/t23/lens_mode
+: > /tmp/resolv.conf
+sync
+umount "$SD_MNT" 2>/dev/null || true
+
+/usr/sbin/t23-audio voice reset_ok >/dev/null 2>&1 || true
+rm -f /run/t23/ota_active
+exit 0

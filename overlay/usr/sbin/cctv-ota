@@ -1,0 +1,185 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# cctv-ota - Hardened Web UI Wi-Fi OTA bridge from onvifd POST /api/ota/upload to t23-ota.
+# Stages exclusively in root-only 0700 /run/ota.XXXXXX tmpfs, verifies SHA-256 + CRC-32 +
+# SquashFS headers via t23-ota BEFORE touching SPI NOR, keeps cctv-tlsd alive until the
+# HTTP/HTTPS response finishes (fixing HTTPS Wi-Fi OTA), and execs the flash + reboot phase
+# strictly through RAM-staged busybox & t23-ota (zero mtd2 paging).
+set -eu
+
+T23_OTA_BIN="${T23_OTA_BIN:-/usr/sbin/t23-ota}"
+T23_STAGE_ROOT="${T23_STAGE_ROOT:-/run}"
+T23_LOCK_DIR="${T23_LOCK_DIR:-$T23_STAGE_ROOT/t23/ota_wrapper.lock}"
+
+json_err_from_log() {
+  ef="$1"; fallback="$2"
+  msg=""
+  if [ -s "$ef" ]; then
+    msg=$(tr '\r' '\n' < "$ef" | sed -n '/[^[:space:]]/p' | tail -n 1 | cut -c1-180 | sed 's/\\/\\\\/g; s/"/\\"/g')
+  fi
+  [ -n "$msg" ] || msg="$fallback"
+  printf '{"ok":false,"error":"%s"}\n' "$msg"
+}
+
+cmd="${1:-}"
+[ "$#" -gt 0 ] && shift
+
+case "$cmd" in
+  status)
+    fw_ver="open-t23-dual v1.0"
+    if [ -s /etc/fuss-fw-ver ]; then
+      v=$(head -n 1 /etc/fuss-fw-ver 2>/dev/null | tr -cd 'A-Za-z0-9._ -')
+      [ -n "$v" ] && fw_ver="$v"
+    fi
+    fw_sha=""
+    if [ -s /etc/fw_sha256 ]; then
+      fw_sha=$(head -n 1 /etc/fw_sha256 2>/dev/null | tr -cd '0-9a-fA-F' | cut -c1-64)
+    fi
+    printf '{"ok":true,"ab_mode":false,"running_slot":"mtd2","active_slot":"mtd2","inactive_slot":"","try_slot":"","try_left":0,"slot_bytes":6600000,"platform":"open-t23-dual","ota_mode":"vp-ota","max_ota_bytes":6600000,"fw_version":"%s","fw_sha256":"%s"}\n' "$fw_ver" "$fw_sha"
+    exit 0
+    ;;
+  flash)
+    if [ "$#" -lt 1 ]; then
+      printf '{"ok":false,"error":"missing OTA input"}\n'
+      exit 1
+    fi
+    src="$1"
+    shift
+    sha=""
+    dry=0
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --sha256)
+          if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+            printf '{"ok":false,"error":"--sha256 requires a 64-hex value"}\n'
+            exit 1
+          fi
+          sha="$2"
+          shift 2
+          ;;
+        --ver)
+          if [ "$#" -lt 2 ]; then
+            printf '{"ok":false,"error":"--ver requires a value"}\n'
+            exit 1
+          fi
+          shift 2
+          ;;
+        --dry-run)
+          dry=1
+          shift
+          ;;
+        *)
+          printf '{"ok":false,"error":"unknown cctv-ota option"}\n'
+          exit 1
+          ;;
+      esac
+    done
+
+    umask 077
+    mkdir -p "$T23_STAGE_ROOT" "$(dirname "$T23_LOCK_DIR")"
+
+    # Mutual exclusion lock (prevents concurrent OTA uploads racing on RAM or SPI NOR)
+    if ! mkdir "$T23_LOCK_DIR" 2>/dev/null; then
+      lp=$(cat "$T23_LOCK_DIR/pid" 2>/dev/null || true)
+      if [ -n "$lp" ] && ! kill -0 "$lp" 2>/dev/null; then
+        rm -rf "$T23_LOCK_DIR" 2>/dev/null || true
+        mkdir "$T23_LOCK_DIR" 2>/dev/null || { printf '{"ok":false,"error":"another OTA is in progress"}\n'; exit 1; }
+      else
+        printf '{"ok":false,"error":"another OTA is in progress"}\n'
+        exit 1
+      fi
+    fi
+    printf '%s\n' "$$" > "$T23_LOCK_DIR/pid" 2>/dev/null || true
+
+    stage=$(mktemp -d "$T23_STAGE_ROOT/ota.XXXXXX")
+    chmod 700 "$stage"
+    trap 'rm -rf "$stage" "$T23_LOCK_DIR"' EXIT INT TERM HUP
+
+    tmp_img="$stage/ota.bin"
+    err_log="$stage/ota.err"
+    if [ "$src" = "-" ]; then
+      cat > "$tmp_img"
+    elif [ -f "$src" ]; then
+      cp "$src" "$tmp_img"
+    else
+      printf '{"ok":false,"error":"missing OTA input"}\n'
+      exit 1
+    fi
+
+    # Pre-flight verify VP_OTA structure, CRC-32, SquashFS headers, and optional SHA-256
+    dry_rc=0
+    if [ -n "$sha" ]; then
+      dry_out=$("$T23_OTA_BIN" --vp-ota "$tmp_img" --sha256 "$sha" --dry-run 2>"$err_log") || dry_rc=$?
+    else
+      dry_out=$("$T23_OTA_BIN" --vp-ota "$tmp_img" --dry-run 2>"$err_log") || dry_rc=$?
+    fi
+    if [ "$dry_rc" -ne 0 ]; then
+      if [ -n "$dry_out" ]; then
+        printf '%s\n' "$dry_out"
+      else
+        json_err_from_log "$err_log" "VP_OTA verification failed"
+      fi
+      exit 1
+    fi
+
+    if [ "$dry" = "1" ]; then
+      printf '%s\n' "$dry_out"
+      exit 0
+    fi
+
+    # Persist any unsaved config to on-board SPI NOR (and optional SD) before stopping daemons
+    /usr/sbin/t23-persist save >/dev/null 2>&1 || true
+    /usr/sbin/t23-netmgr --sync-persist >/dev/null 2>&1 || true
+
+    # Copy statically linked t23-ota and busybox into root-only RAM stage BEFORE touching SPI NOR
+    cp "$T23_OTA_BIN" "$stage/t23-ota"
+    cp /bin/busybox "$stage/busybox"
+    chmod 700 "$stage/t23-ota" "$stage/busybox"
+
+    # Stop supervisors & non-HTTP/TLS daemons, free capture rings, and unmount mtd3+mtd4 cleanly.
+    # NOTE: Keep cctv-tlsd and onvifd alive so HTTP (:80) AND HTTPS (:443) responses finish cleanly!
+    /usr/sbin/t23-supervise stop-ota >/dev/null 2>&1 || true
+    /usr/bin/killall t23-capture t23-audiod t23-qrsetup openimp-tuningd vf-rtspd cctv-mediad cctv-fusslink t23-netmgr dropbear svlogd 2>/dev/null || true
+    "$stage/busybox" sleep 1
+    "$stage/busybox" rm -f /run/vf/ring/* 2>/dev/null || true
+    "$stage/busybox" umount /system/www 2>/dev/null || true
+    "$stage/busybox" umount /system/system 2>/dev/null || true
+
+    # Hand off flash + reboot strictly to RAM-staged busybox so zero overwritten mtd2 pages are ever paged in!
+    trap - EXIT INT TERM HUP
+    exec "$stage/busybox" sh -c '
+      bb="$1"; ota="$2"; img="$3"; err="$4"; sha="$5"; stg="$6"; lck="$7"
+      rc=0
+      if [ -n "$sha" ]; then
+        out=$("$ota" --vp-ota "$img" --sha256 "$sha" --execute 2>"$err") || rc=$?
+      else
+        out=$("$ota" --vp-ota "$img" --execute 2>"$err") || rc=$?
+      fi
+      if [ "$rc" -ne 0 ]; then
+        "$bb" mount -t squashfs -o ro,nosuid,nodev /dev/mtdblock3 /system/system 2>/dev/null || true
+        "$bb" mount -t squashfs -o ro,noexec,nosuid,nodev /dev/mtdblock4 /system/www 2>/dev/null || true
+        msg=""
+        if [ -s "$err" ]; then
+          msg=$("$bb" tr "\r" "\n" < "$err" | "$bb" sed -n "/[^[:space:]]/p" | "$bb" tail -n 1 | "$bb" cut -c1-180 | "$bb" sed "s/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g")
+        fi
+        "$bb" rm -rf "$stg" "$lck" /run/t23/ota_active
+        /usr/sbin/t23-supervise start >/dev/null 2>&1 || true
+        if [ -n "$out" ]; then
+          printf "%s\n" "$out"
+        else
+          [ -n "$msg" ] || msg="SPI NOR flash failed"
+          printf "{\"ok\":false,\"error\":\"%s\"}\n" "$msg"
+        fi
+        exit 1
+      fi
+      "$bb" rm -f "$img" "$err"
+      printf "%s\n" "$out"
+      ("$bb" sleep 2; "$bb" killall cctv-tlsd onvifd 2>/dev/null || true; "$bb" umount /mnt/sd 2>/dev/null || true; "$bb" sync; "$bb" reboot -f) </dev/null >/dev/null 2>&1 &
+      exit 0
+    ' _ "$stage/busybox" "$stage/t23-ota" "$tmp_img" "$err_log" "$sha" "$stage" "$T23_LOCK_DIR"
+    ;;
+  *)
+    printf '{"ok":false,"error":"usage: cctv-ota status | flash <path|-> [--sha256 hex] [--dry-run]"}\n'
+    exit 1
+    ;;
+esac

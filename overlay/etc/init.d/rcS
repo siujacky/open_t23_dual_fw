@@ -1,0 +1,113 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# open-t23-dual hardened boot script (Ingenic T23N Dual-Lens, O-KAM QC6).
+# Zero vendor binaries, zero cloud call-home, zero BLE GATT backdoor, zero SD auto-exec.
+
+umask 022
+export PATH=/system/system/bin:/usr/sbin:/usr/bin:/sbin:/bin
+echo /sbin/mdev > /proc/sys/kernel/hotplug
+/sbin/mdev -s
+
+# Harden symlink/hardlink handling in world-writable sticky directories (/tmp)
+[ -w /proc/sys/fs/protected_symlinks ] && echo 1 > /proc/sys/fs/protected_symlinks 2>/dev/null || true
+[ -w /proc/sys/fs/protected_hardlinks ] && echo 1 > /proc/sys/fs/protected_hardlinks 2>/dev/null || true
+
+# Load GPL audio + exFAT/UTF-8 drivers early from mtd2 so voice status & 64GB+ exFAT SD cards work during SD recovery
+[ -f /lib/modules/audio.ko ] && /sbin/insmod /lib/modules/audio.ko spk_gpio=63 spk_level=1 samplerate=16000
+[ -f /lib/modules/nls_utf8.ko ] && /sbin/insmod /lib/modules/nls_utf8.ko
+[ -f /lib/modules/exfat.ko ] && /sbin/insmod /lib/modules/exfat.ko
+
+# Physical Reset-button (PB26/GPIO 58) gated MicroSD recovery & firmware upgrade
+# Runs directly from mtd2 BEFORE mounting mtd3/mtd4; normal boots skip SD and lock SPI NOR
+/usr/sbin/t23-ota --sd-boot || true
+
+# Feed Ingenic jz-wdt hardware watchdog (stock U-Boot arms WDT before booting Linux!)
+[ -c /dev/watchdog ] && /sbin/watchdog -t 5 -T 60 /dev/watchdog
+
+/sbin/ifconfig lo 127.0.0.1 up
+mkdir -p /system/system /system/www /run/t23 /run/net /run/vf/status /run/vf/ring /run/vf/audio /run/wpa_supplicant /mnt/persist/cctv /mnt/sd /var/run /var/log/capture
+chmod 700 /mnt/persist/cctv /run/net 2>/dev/null || true
+ln -sfn /run/wpa_supplicant /var/run/wpa_supplicant
+/bin/mount -t squashfs -o ro,nosuid,nodev /dev/mtdblock3 /system/system
+/bin/mount -t squashfs -o ro,noexec,nosuid,nodev /dev/mtdblock4 /system/www
+
+# Return to init immediately so ttyS1 root console prompt starts right away;
+# complete remaining hardware, persisted config restore, Wi-Fi AP/STA, and supervised daemons in background.
+(
+  # Load strictly required GPL hardware modules (NO aic_btusb.ko, NO lbh_server, NO vp_logger.ko)
+  [ -f /etc/iic/i2c-gpio.ko ] && /sbin/insmod /etc/iic/i2c-gpio.ko iic_sda=52 iic_scl=53
+  [ -f /system/system/bin/motor_iic.ko ] && /sbin/insmod /system/system/bin/motor_iic.ko
+  [ -f /system/system/bin/vp-gpio.ko ] && /sbin/insmod /system/system/bin/vp-gpio.ko
+  [ -f /system/system/bin/sample_pwm_core.ko ] && /sbin/insmod /system/system/bin/sample_pwm_core.ko
+  [ -f /system/system/bin/sample_pwm_hal.ko ] && /sbin/insmod /system/system/bin/sample_pwm_hal.ko
+  [ -f /system/system/bin/sinfo.ko ] && /sbin/insmod /system/system/bin/sinfo.ko i2c_num_max=2 reset_gpio=18
+  if [ -e /proc/jz/sinfo/info ]; then
+    echo 1 > /proc/jz/sinfo/info 2>/dev/null || true
+    echo "[boot] sinfo: $(tr '\n' ' ' < /proc/jz/sinfo/info 2>/dev/null)"
+  fi
+  [ -f /system/system/media/tx-isp-t23.ko ] && /sbin/insmod /system/system/media/tx-isp-t23.ko mipi_switch_gpio=7 isp_clk=153000000 isp_clka=416000000
+
+  # Auto-load matching dual-sensor pair (OS02N10 or GC1084); open-tx-isp secondary guard keeps primary slot intact
+  if grep -q "os02n10" /proc/jz/sinfo/info 2>/dev/null; then
+    echo "[boot] loading OS02N10 dual-sensor drivers"
+    /sbin/insmod /system/system/media/sensor_os02n10_t23_double.ko rst_gpio=18
+    /sbin/insmod /system/system/media/sensor_os02n10s1_t23_double.ko
+  elif [ -f /system/system/media/sensor_gc1084_t23_double.ko ]; then
+    echo "[boot] loading GC1084 dual-sensor drivers"
+    /sbin/insmod /system/system/media/sensor_gc1084_t23_double.ko reset_gpio=18 shvflip=1
+    /sbin/insmod /system/system/media/sensor_gc1084s1_t23_double.ko reset_gpio=-1 shvflip=1
+  fi
+
+  # Load DesignWare USB 2.0 OTG host driver (required for onboard AIC8800 USB Wi-Fi!)
+  [ -f /lib/modules/usb/dwc2.ko ] && /sbin/insmod /lib/modules/usb/dwc2.ko
+
+  # Load AIC8800DC / AIC8800D80 Wi-Fi driver (STA/AP only; BLE strictly omitted)
+  [ -f /addfs/wifi/aic_load_fw.ko ] && /sbin/insmod /addfs/wifi/aic_load_fw.ko aic_fw_path="/addfs/wifi"
+  [ -f /addfs/wifi/aic8800_fdrv.ko ] && /sbin/insmod /addfs/wifi/aic8800_fdrv.ko
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    [ -d /sys/class/net/wlan0 ] && break
+    sleep 1
+  done
+
+  # Apply deterministic locally-administered MAC derived from immutable mtd5 PCAM
+  if [ -d /sys/class/net/wlan0 ] && [ -x /usr/sbin/t23-hwprobe ]; then
+    MAC=$(/usr/sbin/t23-hwprobe --derive-mac 2>/dev/null || true)
+    if [ -n "$MAC" ]; then
+      /sbin/ifconfig wlan0 down 2>/dev/null || true
+      /sbin/ifconfig wlan0 hw ether "$MAC" 2>/dev/null || true
+      /sbin/ifconfig wlan0 up 2>/dev/null || true
+    fi
+    echo "[boot] wlan0 ready (mac=$(cat /sys/class/net/wlan0/address 2>/dev/null))"
+  else
+    echo "[boot] WARN: wlan0 not found after 12s"
+  fi
+
+  # CRITICAL: Synchronously restore persisted on-board SPI NOR (mtd5 A/B) config FIRST,
+  # then optional MicroSD fallback (camera.conf, wpa.conf, hw.conf, tls/, ssh/, etc.)
+  # BEFORE creating default camera.conf or starting ANY network daemon (prevents cold-boot auth bypass!)
+  /usr/sbin/t23-netmgr --restore-persist >/dev/null 2>&1 || true
+
+  # Initialize TMI8150B PTZ limits and restore persisted Active Lens + Day/Night IR-cut/LED state
+  /usr/sbin/t23-ptz init >/dev/null 2>&1 || true
+  /usr/sbin/t23-hw restore >/dev/null 2>&1 || /usr/sbin/t23-hw ircut day >/dev/null 2>&1 || true
+
+  if [ ! -f /mnt/persist/cctv/camera.conf ]; then
+    ( umask 077; printf '# open-t23-dual default config\n' > /mnt/persist/cctv/camera.conf )
+  fi
+  chmod 700 /mnt/persist/cctv 2>/dev/null || true
+  for sf in /mnt/persist/cctv/camera.conf /mnt/persist/cctv/wpa.conf /mnt/persist/cctv/fusslink.conf \
+            /mnt/persist/cctv/ssh/authorized_keys /mnt/persist/cctv/ssh/hostkey_ed25519 \
+            /mnt/persist/cctv/tls/*.key; do
+    [ -f "$sf" ] && chmod 600 "$sf" 2>/dev/null || true
+  done
+
+  : > /tmp/resolv.conf
+  printf 'vf open-t23-dual\n' > /run/vf/media.mode
+  if [ -s /mnt/persist/cctv/wpa.conf ]; then
+    printf 'connecting\n' > /tmp/net_mode
+  else
+    printf 'scanning\n' > /tmp/net_mode
+  fi
+  echo "[boot] starting supervised daemons"
+  /usr/sbin/t23-supervise start
+) &

@@ -1,0 +1,31 @@
+{
+  "board": "veepai_qc6_t23n_dual_aic8800u",
+  "notes": "Verified against stock ROM www.veepai.com-20.211.109.8 (VP080S-JB7A2-XJG). IR-cut is driven via TMI8150B on I2C-2 (SDA=52, SCL=53, addr=0x20, regs 0x15..0x17); fallback GPIO 57/58 retained for non-TMI variants.",
+  "gpio": {
+    "mipi_switch": 7,
+    "sensor_reset": 18,
+    "white": 50,
+    "i2c_motor_sda": 52,
+    "i2c_motor_scl": 53,
+    "ircut": "57 58",
+    "mmc_power": 60,
+    "ir850": 61,
+    "wlan": {
+      "pin": 62,
+      "active_low": true
+    },
+    "speaker_pa": 63
+  },
+  "motor": {
+    "type": "i2c-tmi8150b",
+    "i2c_bus": 2,
+    "i2c_addr": "0x20",
+    "chip_id_reg": "0x1d",
+    "chip_id_val": "0x53",
+    "steps_pan": 6300,
+    "home_pan": 3150,
+    "steps_tilt": 1800,
+    "home_tilt": 1100,
+    "privacy_tilt_offset": 700
+  }
+}

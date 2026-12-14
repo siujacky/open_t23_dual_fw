@@ -1,0 +1,2243 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "open-t23-dual Camera API (O-KAM QC6 Ingenic T23N Dual-Lens)",
+    "version": "1.0.0",
+    "license": {
+      "name": "GPL-2.0-or-later / MIT"
+    },
+    "description": "100% open-source, LAN-first HTTP (:80) and HTTPS (:443) REST + ONVIF + RTSP (:554) + WebSocket API for the O-KAM QC6 dual-GC1084 Ingenic T23N camera.\n\nRules:\n1. Every POST /api/* endpoint requires header `X-CCTV-Request: 1`.\n2. Open on LAN after factory reset; once `admin_pass` is configured, HTTP Digest or Basic auth is enforced (and RTSP :554 enforces HTTP Digest).\n3. Live browser/AI WebSockets use single-use HMAC tokens from `GET /api/media/token` passed via `Sec-WebSocket-Protocol: cctv1, <token>`."
+  },
+  "servers": [
+    {
+      "url": "/",
+      "description": "This camera (HTTP :80 or HTTPS :443)"
+    }
+  ],
+  "tags": [
+    {
+      "name": "Status & Diagnostics",
+      "description": "Telemetry, hardware probe, events, and Root CA"
+    },
+    {
+      "name": "Dual-Lens & Hardware",
+      "description": "PA07 MIPI mux (0/1/Side-by-Side), IR-cut, LEDs, siren"
+    },
+    {
+      "name": "PTZ & Presets",
+      "description": "TMI8150B I2C pan/tilt, home, calibration, and presets 1..8"
+    },
+    {
+      "name": "Live Media & Snapshot",
+      "description": "JPEG snapshot, media tokens, and fMP4/PCMU WebSockets"
+    },
+    {
+      "name": "Settings & Network",
+      "description": "Configuration, watermark, Wi-Fi, time, backup, SSH, setup"
+    },
+    {
+      "name": "Firmware OTA",
+      "description": "RAM-staged VP_OTA status and SPI NOR upload"
+    },
+    {
+      "name": "NVR & Cloud",
+      "description": "Optional NVR fleet adoption and opt-in Fuss-Cam proxy"
+    }
+  ],
+  "security": [
+    {
+      "DigestAuth": []
+    },
+    {
+      "BasicAuth": []
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "DigestAuth": {
+        "type": "http",
+        "scheme": "digest"
+      },
+      "BasicAuth": {
+        "type": "http",
+        "scheme": "basic"
+      }
+    },
+    "parameters": {
+      "CsrfHeader": {
+        "name": "X-CCTV-Request",
+        "in": "header",
+        "required": true,
+        "description": "Anti-CSRF header required on all POST /api/* endpoints",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "1"
+          ]
+        }
+      },
+      "WsSubprotocol": {
+        "name": "Sec-WebSocket-Protocol",
+        "in": "header",
+        "required": true,
+        "description": "Single-use 60 s HMAC token from GET /api/media/token: `cctv1, <token>`",
+        "schema": {
+          "type": "string",
+          "example": "cctv1, <token>"
+        }
+      }
+    },
+    "schemas": {
+      "GenericObj": {
+        "type": "object",
+        "additionalProperties": true
+      },
+      "OkResp": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "msg": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      },
+      "ErrResp": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "example": false
+          },
+          "error": {
+            "type": "string"
+          }
+        }
+      },
+      "HwState": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "lens": {
+            "type": "integer",
+            "enum": [
+              0,
+              1,
+              2
+            ]
+          },
+          "lens_mode": {
+            "type": "string",
+            "enum": [
+              "lens0",
+              "lens1",
+              "dual"
+            ]
+          },
+          "mipi_switch_gpio": {
+            "type": "integer",
+            "example": 7
+          },
+          "ircut": {
+            "type": "string",
+            "enum": [
+              "day",
+              "night"
+            ]
+          },
+          "ir_led": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "white_led": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "siren": {
+            "type": "integer",
+            "enum": [
+              0,
+              1
+            ]
+          },
+          "spk_pa": {
+            "type": "integer",
+            "enum": [
+              0,
+              1
+            ]
+          },
+          "ldr_raw": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": true
+      },
+      "OtaStatus": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "platform": {
+            "type": "string",
+            "example": "open-t23-dual"
+          },
+          "ota_mode": {
+            "type": "string",
+            "example": "vp-ota"
+          },
+          "ab_mode": {
+            "type": "boolean",
+            "example": false
+          },
+          "running_slot": {
+            "type": "string",
+            "example": "mtd2"
+          },
+          "active_slot": {
+            "type": "string",
+            "example": "mtd2"
+          },
+          "inactive_slot": {
+            "type": "string",
+            "example": ""
+          },
+          "try_slot": {
+            "type": "string",
+            "example": ""
+          },
+          "try_left": {
+            "type": "integer",
+            "example": 0
+          },
+          "slot_bytes": {
+            "type": "integer",
+            "example": 6600000
+          },
+          "max_ota_bytes": {
+            "type": "integer",
+            "example": 6600000
+          },
+          "fw_version": {
+            "type": "string"
+          },
+          "fw_sha256": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Invalid parameters",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrResp"
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "Authentication required",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrResp"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "Missing X-CCTV-Request header, setup mode, or password required",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrResp"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "Resource not found or endpoint inactive in current mode",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrResp"
+            }
+          }
+        }
+      },
+      "Conflict": {
+        "description": "Conflicting state (e.g., already adopted, busy, or full)",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrResp"
+            }
+          }
+        }
+      },
+      "TooManyRequests": {
+        "description": "Cooldown or rate limit active",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrResp"
+            }
+          }
+        }
+      },
+      "InternalError": {
+        "description": "Hardware or system command failed",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrResp"
+            }
+          }
+        }
+      },
+      "ServiceUnavailable": {
+        "description": "Service or capture ring temporarily unavailable",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrResp"
+            }
+          }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/api/status": {
+      "get": {
+        "tags": [
+          "Status & Diagnostics"
+        ],
+        "summary": "Camera status, RTSP URLs, PTZ position, and active ONVIF events",
+        "responses": {
+          "200": {
+            "description": "Status JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericObj"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api/debug": {
+      "get": {
+        "tags": [
+          "Status & Diagnostics"
+        ],
+        "summary": "System health, memory, watchdog, Wi-Fi RSSI, privacy audit, and rotated logs",
+        "responses": {
+          "200": {
+            "description": "Diagnostics JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericObj"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api/hwprobe": {
+      "get": {
+        "tags": [
+          "Status & Diagnostics"
+        ],
+        "summary": "Read-only T23N dual-GC1084, TMI8150B (/dev/key_gpio) and mtd5 PCAM CRC-32 diagnostics",
+        "responses": {
+          "200": {
+            "description": "Hardware probe JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericObj"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/api/events": {
+      "get": {
+        "tags": [
+          "Status & Diagnostics"
+        ],
+        "summary": "Active ONVIF DigitalInput states, event history, and Front Button (PB22/PB19) events",
+        "responses": {
+          "200": {
+            "description": "Events and front button state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericObj"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api/event": {
+      "post": {
+        "tags": [
+          "Status & Diagnostics"
+        ],
+        "summary": "Inject external ONVIF DigitalInput event (fall | presence | button1 | button2)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "fall",
+                      "presence",
+                      "button1",
+                      "button2"
+                    ]
+                  },
+                  "state": {
+                    "type": "string",
+                    "enum": [
+                      "0",
+                      "1"
+                    ]
+                  },
+                  "hold": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 3600,
+                    "description": "Hold seconds (1..3600)"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Event recorded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/ca.crt": {
+      "get": {
+        "tags": [
+          "Status & Diagnostics"
+        ],
+        "summary": "Download per-device ECDSA P-256 Root CA certificate (PEM)",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "PEM Root CA certificate",
+            "content": {
+              "application/x-x509-ca-cert": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "TLS CA not yet generated",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/hw": {
+      "get": {
+        "tags": [
+          "Dual-Lens & Hardware"
+        ],
+        "summary": "Read active lens (0/1/2/3), IR-cut filter, IR LED, floodlight, siren, and LDR state",
+        "responses": {
+          "200": {
+            "description": "Hardware state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HwState"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Dual-Lens & Hardware"
+        ],
+        "summary": "Control dual-lens MIPI mux (single, side-by-side, or top/bottom stacked), IR-cut, IR LED, floodlight, or siren",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "enum": [
+                      "lens",
+                      "ircut",
+                      "ir_led",
+                      "white_led",
+                      "siren"
+                    ]
+                  },
+                  "val": {
+                    "type": "string",
+                    "description": "lens: 0|1|2|3|primary|secondary|dual|sbs|both|top_bottom|tb|stack|stacked|vertical; ircut: day|night|0|1; ir_led/white_led: 0..100|on|off|toggle; siren: on|off|toggle|0|1"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "val"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated hardware state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HwState"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/api/ptz": {
+      "post": {
+        "tags": [
+          "PTZ & Presets"
+        ],
+        "summary": "Web UI / continuous (cardinal + diagonal) / absolute / relative / home PTZ control on TMI8150B",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "move": {
+                    "type": "string",
+                    "enum": [
+                      "left",
+                      "right",
+                      "up",
+                      "down",
+                      "up_left",
+                      "up_right",
+                      "down_left",
+                      "down_right",
+                      "stop",
+                      "home",
+                      "set_home",
+                      "abs",
+                      "rel"
+                    ]
+                  },
+                  "speed": {
+                    "type": "number",
+                    "minimum": 0.1,
+                    "maximum": 1.0
+                  },
+                  "pan": {
+                    "type": "number",
+                    "minimum": -2.0,
+                    "maximum": 2.0,
+                    "description": "Absolute pan (-1..1) or fallback relative delta (-2..2)"
+                  },
+                  "tilt": {
+                    "type": "number",
+                    "minimum": -2.0,
+                    "maximum": 2.0,
+                    "description": "Absolute tilt (-1..1) or fallback relative delta (-2..2)"
+                  },
+                  "dx": {
+                    "type": "number",
+                    "minimum": -2.0,
+                    "maximum": 2.0,
+                    "description": "Relative pan delta for move=rel (-2..2)"
+                  },
+                  "dy": {
+                    "type": "number",
+                    "minimum": -2.0,
+                    "maximum": 2.0,
+                    "description": "Relative tilt delta for move=rel (-2..2)"
+                  },
+                  "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 300,
+                    "maximum": 10000,
+                    "description": "Auto-stop deadline for continuous moves (300..10000 ms)"
+                  }
+                },
+                "required": [
+                  "move"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "PTZ command executed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/api/ptz/status": {
+      "get": {
+        "tags": [
+          "PTZ & Presets"
+        ],
+        "summary": "Current normalized pan/tilt coordinates, hardware steps, live motor moving flag, optical span metadata (pan_span_deg, tilt_span_deg, tilt_zero_pitch_deg), and calibration status",
+        "responses": {
+          "200": {
+            "description": "PTZ status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericObj"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api/ptz/t23": {
+      "post": {
+        "tags": [
+          "PTZ & Presets"
+        ],
+        "summary": "Direct TMI8150B motor commands (dir, move, goto, stop, home, set-home, calibrate, privacy, status, preset-*)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "dir",
+                      "move",
+                      "goto",
+                      "stop",
+                      "home",
+                      "set-home",
+                      "calibrate",
+                      "privacy",
+                      "status",
+                      "preset-list",
+                      "preset-go",
+                      "preset-set",
+                      "preset-del"
+                    ]
+                  },
+                  "dir": {
+                    "type": "string",
+                    "enum": [
+                      "up",
+                      "down",
+                      "left",
+                      "right",
+                      "stop"
+                    ],
+                    "description": "Required when action=dir"
+                  },
+                  "speed": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10,
+                    "description": "Optional motor speed (1..10) when action=dir"
+                  },
+                  "x": {
+                    "type": "integer",
+                    "description": "Step delta (action=move) or target step (action=goto)"
+                  },
+                  "y": {
+                    "type": "integer",
+                    "description": "Step delta (action=move) or target step (action=goto)"
+                  },
+                  "index": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 8,
+                    "description": "Preset slot (1..8) for preset-go/preset-set/preset-del"
+                  }
+                },
+                "required": [
+                  "action"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Direct TMI8150B response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/api/ptz/presets": {
+      "get": {
+        "tags": [
+          "PTZ & Presets"
+        ],
+        "summary": "List saved PTZ presets (slots 1..8)",
+        "responses": {
+          "200": {
+            "description": "Preset list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericObj"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "PTZ & Presets"
+        ],
+        "summary": "Save, recall, or remove a PTZ preset (slots 1..8)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "set",
+                      "goto",
+                      "remove"
+                    ]
+                  },
+                  "token": {
+                    "type": "string",
+                    "pattern": "^[1-8]$",
+                    "description": "Preset slot 1..8 (optional on action=set; auto-assigns first free slot)"
+                  },
+                  "speed": {
+                    "type": "number",
+                    "minimum": 0.1,
+                    "maximum": 1.0
+                  }
+                },
+                "required": [
+                  "action"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Preset updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/api/ptz/calibrate": {
+      "post": {
+        "tags": [
+          "PTZ & Presets"
+        ],
+        "summary": "Start or abort TMI8150B pan/tilt homing calibration (60 s cooldown)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "start",
+                      "abort"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Calibration status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/api/snapshot.jpg": {
+      "get": {
+        "tags": [
+          "Live Media & Snapshot"
+        ],
+        "summary": "Hardware-encoded JPEG snapshot (640x368 single-lens or side-by-side)",
+        "responses": {
+          "200": {
+            "description": "JPEG frame",
+            "content": {
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/media/token": {
+      "get": {
+        "tags": [
+          "Live Media & Snapshot"
+        ],
+        "summary": "Issue single-use 60 s HMAC WebSocket tokens for video, audio, and (password-gated) 2-way talk",
+        "responses": {
+          "200": {
+            "description": "Scoped media tokens and ws_port",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericObj"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/ws/video": {
+      "get": {
+        "tags": [
+          "Live Media & Snapshot"
+        ],
+        "summary": "WebSocket fMP4 H.264 stream (port 8081 or WSS :443; Sec-WebSocket-Protocol: cctv1, <video_token>)",
+        "security": [],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WsSubprotocol"
+          },
+          {
+            "name": "stream",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "sd",
+                "hd"
+              ],
+              "default": "sd"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "WebSocket upgrade \u2014 binary fMP4 segments + JSON info/status messages"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/ws/audio": {
+      "get": {
+        "tags": [
+          "Live Media & Snapshot"
+        ],
+        "summary": "WebSocket 8 kHz mono G.711 PCMU microphone stream (Sec-WebSocket-Protocol: cctv1, <audio_token>)",
+        "security": [],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WsSubprotocol"
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "WebSocket upgrade \u2014 binary PCMU packets + dBFS level JSON"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/ws/talk": {
+      "get": {
+        "tags": [
+          "Live Media & Snapshot"
+        ],
+        "summary": "WebSocket 2-way speaker backchannel (160-byte 8 kHz PCMU frames; requires camera password)",
+        "security": [],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WsSubprotocol"
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "WebSocket upgrade \u2014 send binary PCMU frames to speaker"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/config": {
+      "get": {
+        "tags": [
+          "Settings & Network"
+        ],
+        "summary": "Read persisted camera configuration (secrets redacted)",
+        "responses": {
+          "200": {
+            "description": "Configuration JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericObj"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Settings & Network"
+        ],
+        "summary": "Update camera name, timezone, watermark/label, pan/tilt invert, network, password, internet, or mediad",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  },
+                  "watermark": {
+                    "type": "string",
+                    "enum": [
+                      "0",
+                      "1"
+                    ]
+                  },
+                  "tz": {
+                    "type": "string"
+                  },
+                  "pan_invert": {
+                    "type": "string",
+                    "enum": [
+                      "0",
+                      "1"
+                    ]
+                  },
+                  "tilt_invert": {
+                    "type": "string",
+                    "enum": [
+                      "0",
+                      "1"
+                    ]
+                  },
+                  "mediad": {
+                    "type": "string",
+                    "enum": [
+                      "0",
+                      "1"
+                    ]
+                  },
+                  "internet": {
+                    "type": "string",
+                    "enum": [
+                      "0",
+                      "1"
+                    ]
+                  },
+                  "net_mode": {
+                    "type": "string",
+                    "enum": [
+                      "dhcp",
+                      "static"
+                    ]
+                  },
+                  "ip": {
+                    "type": "string"
+                  },
+                  "mask": {
+                    "type": "string"
+                  },
+                  "gw": {
+                    "type": "string"
+                  },
+                  "dns": {
+                    "type": "string"
+                  },
+                  "ntp": {
+                    "type": "string"
+                  },
+                  "admin_user": {
+                    "type": "string"
+                  },
+                  "admin_pass": {
+                    "type": "string"
+                  },
+                  "clear_auth": {
+                    "type": "string",
+                    "enum": [
+                      "1"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Configuration updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/api/wifi/scan": {
+      "get": {
+        "tags": [
+          "Settings & Network"
+        ],
+        "summary": "Trigger or read background 2.4 GHz Wi-Fi scan results on wlan0 (AIC8800DC)",
+        "responses": {
+          "200": {
+            "description": "Wi-Fi scan results",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericObj"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api/wifi": {
+      "post": {
+        "tags": [
+          "Settings & Network"
+        ],
+        "summary": "Switch to a new 2.4 GHz Wi-Fi network (reverts to previous network on failure)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "ssid": {
+                    "type": "string"
+                  },
+                  "password": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "ssid"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Wi-Fi switch queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/qr/status": {
+      "get": {
+        "tags": [
+          "Settings & Network"
+        ],
+        "summary": "Camera-lens QR quick-setup & reader status (scanning state, frames decoded, mode, SSID or decoded text; Wi-Fi password is never returned)",
+        "responses": {
+          "200": {
+            "description": "QR scanner status JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericObj"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api/qr": {
+      "post": {
+        "tags": [
+          "Settings & Network"
+        ],
+        "summary": "Start or stop camera-lens QR scanner (t23-qrsetup): scan_wifi (auto-join WIFI: QR), read_any (decode arbitrary QR text), or stop",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "scan_wifi",
+                      "read_any",
+                      "stop"
+                    ]
+                  }
+                },
+                "required": [
+                  "action"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "QR scanner state updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/api/setup/info": {
+      "get": {
+        "tags": [
+          "Settings & Network"
+        ],
+        "summary": "Setup hotspot metadata and scanned 2.4 GHz APs (active only in AP setup mode)",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Setup info JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericObj"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/setup": {
+      "post": {
+        "tags": [
+          "Settings & Network"
+        ],
+        "summary": "Submit initial Wi-Fi STA credentials while in AP setup mode",
+        "security": [],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "ssid": {
+                    "type": "string"
+                  },
+                  "password": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  },
+                  "tz": {
+                    "type": "string"
+                  },
+                  "admin_pass": {
+                    "type": "string"
+                  },
+                  "net_mode": {
+                    "type": "string",
+                    "enum": [
+                      "dhcp",
+                      "static"
+                    ]
+                  },
+                  "ip": {
+                    "type": "string"
+                  },
+                  "mask": {
+                    "type": "string"
+                  },
+                  "gw": {
+                    "type": "string"
+                  },
+                  "dns": {
+                    "type": "string"
+                  },
+                  "epoch": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "ssid"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Setup accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/time": {
+      "post": {
+        "tags": [
+          "Settings & Network"
+        ],
+        "summary": "Set camera system clock from Unix epoch seconds",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "epoch": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "epoch"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Clock updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/ssh": {
+      "get": {
+        "tags": [
+          "Settings & Network"
+        ],
+        "summary": "Read key-only Dropbear SSH state, host fingerprint, and authorized public keys",
+        "responses": {
+          "200": {
+            "description": "SSH state JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericObj"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Settings & Network"
+        ],
+        "summary": "Enable/disable SSH (physical reset button PB26 confirm required to enable) or add/remove public keys",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "string",
+                    "enum": [
+                      "0",
+                      "1"
+                    ]
+                  },
+                  "add_key": {
+                    "type": "string"
+                  },
+                  "remove_key": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated SSH state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/api/export": {
+      "get": {
+        "tags": [
+          "Settings & Network"
+        ],
+        "summary": "Download plain-text camera settings backup",
+        "responses": {
+          "200": {
+            "description": "Settings backup text",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api/import": {
+      "post": {
+        "tags": [
+          "Settings & Network"
+        ],
+        "summary": "Restore camera settings backup and schedule reboot",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "data": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "data"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Settings restored; rebooting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/reboot": {
+      "post": {
+        "tags": [
+          "Settings & Network"
+        ],
+        "summary": "Sync persisted config to SD and reboot camera",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Reboot scheduled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/factory-reset": {
+      "post": {
+        "tags": [
+          "Settings & Network"
+        ],
+        "summary": "Erase all user settings, Wi-Fi credentials, password, SSH keys, and SD persisted config, then reboot into Setup Mode (CCTV-Setup-T23)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "confirm": {
+                    "type": "string",
+                    "enum": [
+                      "1"
+                    ],
+                    "description": "Must be '1' to confirm destructive factory reset"
+                  }
+                },
+                "required": [
+                  "confirm"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Factory reset scheduled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/ota/status": {
+      "get": {
+        "tags": [
+          "Firmware OTA"
+        ],
+        "summary": "Query VP_OTA mode, max image budget (6.6 MiB), firmware version, and build SHA-256",
+        "responses": {
+          "200": {
+            "description": "OTA status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OtaStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/ota/upload": {
+      "post": {
+        "tags": [
+          "Firmware OTA"
+        ],
+        "summary": "Upload and flash VP_OTA_*.bin from RAM (requires camera password + X-OTA-Target: open-t23-dual)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          },
+          {
+            "name": "X-OTA-Target",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "open-t23-dual"
+              ]
+            }
+          },
+          {
+            "name": "X-OTA-SHA256",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{64}$"
+            }
+          },
+          {
+            "name": "X-OTA-DryRun",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "VP_OTA verified and flashed; rebooting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/api/fusscam": {
+      "get": {
+        "tags": [
+          "NVR & Cloud"
+        ],
+        "summary": "Inspect optional opt-in Fuss-Cam TLS/WSS relay status (requires camera password)",
+        "responses": {
+          "200": {
+            "description": "Fuss-Cam relay status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericObj"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "NVR & Cloud"
+        ],
+        "summary": "Configure, register/pair, or unpair optional Fuss-Cam proxy",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "save",
+                      "pair",
+                      "unpair"
+                    ]
+                  },
+                  "enabled": {
+                    "type": "string",
+                    "enum": [
+                      "0",
+                      "1"
+                    ]
+                  },
+                  "stream": {
+                    "type": "string",
+                    "enum": [
+                      "sd",
+                      "hd"
+                    ]
+                  },
+                  "server": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "action"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Fuss-Cam state updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/adopt/info": {
+      "get": {
+        "tags": [
+          "NVR & Cloud"
+        ],
+        "summary": "Unauthenticated read-only NVR discovery & adoption capability summary",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Adoption info",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericObj"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/adopt": {
+      "post": {
+        "tags": [
+          "NVR & Cloud"
+        ],
+        "summary": "Adopt camera into an IP-locked local NVR fleet",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "nvr_host": {
+                    "type": "string"
+                  },
+                  "nvr_ip": {
+                    "type": "string"
+                  },
+                  "admin_user": {
+                    "type": "string"
+                  },
+                  "admin_pass": {
+                    "type": "string"
+                  },
+                  "managed_since": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "ntp": {
+                    "type": "string"
+                  },
+                  "tz": {
+                    "type": "string"
+                  },
+                  "mediad": {
+                    "type": "string",
+                    "enum": [
+                      "0",
+                      "1"
+                    ]
+                  }
+                },
+                "required": [
+                  "nvr_host"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Camera adopted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/api/unadopt": {
+      "post": {
+        "tags": [
+          "NVR & Cloud"
+        ],
+        "summary": "Release camera from NVR-managed mode (requires HTTP Digest auth)",
+        "security": [
+          {
+            "DigestAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfHeader"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "clear_auth": {
+                    "type": "string",
+                    "enum": [
+                      "0",
+                      "1"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Camera unadopted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    }
+  }
+}

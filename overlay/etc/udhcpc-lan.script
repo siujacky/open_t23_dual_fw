@@ -1,0 +1,76 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Strict LAN-only DHCP script: configures IP/netmask on wlan0.
+# ALWAYS flushes any existing default route first, and only installs a default gateway + DNS
+# when the last internet= line in camera.conf is 1 OR fusslink.conf has enabled=1.
+set -f
+[ -n "$1" ] || exit 1
+
+CONF=/mnt/persist/cctv/camera.conf
+FUSS=/mnt/persist/cctv/fusslink.conf
+
+internet_allowed() {
+  [ "$(sed -n 's/^internet=//p' "$CONF" 2>/dev/null | sed -n '$p')" = "1" ] && return 0
+  [ -x /usr/sbin/cctv-fusslink ] && [ "$(sed -n 's/^enabled=\([01]\).*/\1/p' "$FUSS" 2>/dev/null | sed -n '$p')" = "1" ] && return 0
+  return 1
+}
+
+atomic_write() {
+  aw_dst="$1"; shift
+  aw_tmp=$(/bin/mktemp /tmp/.net.XXXXXX) || return 1
+  printf '%s' "$*" > "$aw_tmp" && chmod 644 "$aw_tmp" && mv -f "$aw_tmp" "$aw_dst" || { rm -f "$aw_tmp"; return 1; }
+}
+
+flush_default_routes() {
+  while /sbin/route del default 2>/dev/null; do :; done
+}
+
+case "$1" in
+  deconfig)
+    flush_default_routes
+    /sbin/ifconfig "$interface" 0.0.0.0 up
+    rm -f /tmp/gateway /tmp/dns
+    atomic_write /tmp/resolv.conf ""
+    ;;
+  bound|renew)
+    /sbin/ifconfig "$interface" "$ip" ${subnet:+netmask "$subnet"} ${broadcast:+broadcast "$broadcast"} up
+    flush_default_routes
+
+    first_gw=""
+    for r in ${router:-}; do
+      first_gw="$r"
+      break
+    done
+    if [ -n "$first_gw" ]; then
+      atomic_write /tmp/gateway "${first_gw}
+"
+    else
+      rm -f /tmp/gateway
+    fi
+    if [ -n "${dns:-}" ]; then
+      atomic_write /tmp/dns "${dns}
+"
+    else
+      rm -f /tmp/dns
+    fi
+
+    tmp_res=$(/bin/mktemp /tmp/.res.XXXXXX) || exit 1
+    : > "$tmp_res"
+    if internet_allowed; then
+      for r in ${router:-}; do
+        /sbin/route add default gw "$r" dev "$interface" 2>/dev/null || true
+      done
+      for d in ${dns:-}; do
+        printf 'nameserver %s\n' "$d" >> "$tmp_res"
+      done
+    fi
+    chmod 644 "$tmp_res"
+    mv -f "$tmp_res" /tmp/resolv.conf
+
+    if [ "$1" = "bound" ] && [ ! -f /run/t23/wifi_announced ] && [ ! -f /run/net/trying ]; then
+      touch /run/t23/wifi_announced
+      /usr/sbin/t23-audio voice wifi_connected >/dev/null 2>&1 &
+    fi
+    ;;
+esac
+exit 0

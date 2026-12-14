@@ -1,0 +1,712 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# t23-netmgr - Hardened Wi-Fi onboarding & LAN-only network manager for open-t23-dual.
+#
+# CLI modes:
+#   t23-netmgr --restore-persist   Synchronously restore persisted SD config before daemons start
+#   t23-netmgr --sync-persist      Synchronously flush persisted RAM config to SD (used on shutdown/OTA)
+#   t23-netmgr                     Run foreground network onboarding & LAN-containment loop
+#
+# Persistence: Primary storage is on-board SPI NOR flash via /usr/sbin/t23-persist (atomic A/B
+# ping-pong slots in mtd5's two unused 64 KiB tail regions; factory PCAM Copy A & Copy B are
+# NEVER modified). Optional MicroSD mirror (/mnt/sd/.open-t23-dual/persist/) acts as secondary
+# backup/migration when present.
+
+PATH=/system/system/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+P=/mnt/persist/cctv
+CONF=$P/camera.conf
+FUSS=$P/fusslink.conf
+WPA=$P/wpa.conf
+WPA_TRY=$P/wpa.conf.try
+IF=wlan0
+REQ=/tmp/net_request
+NETDIR=/run/net
+AP_PID=$NETDIR/wpa_ap.pid
+SD_MNT=/mnt/sd
+SD_PERSIST=$SD_MNT/.open-t23-dual/persist
+SD_LOADED=/run/t23/sd_persist_loaded
+FLASH_LOADED=/run/t23/flash_persist_loaded
+PERSIST_LOCK=/run/t23/persist.lock
+PERSIST_TOP="wpa.conf camera.conf ptz_presets.conf fusslink.conf vf.conf hw.conf wdt_resets"
+PERSIST_DIRS="ssh tls"
+
+mkdir -p "$P" "$NETDIR" /run/t23 /run/wpa_supplicant /var/run "$SD_MNT"
+chmod 700 "$P" "$NETDIR" 2>/dev/null || true
+ln -sfn /run/wpa_supplicant /var/run/wpa_supplicant
+
+log() {
+  # Logged to stdout for svlogd (/var/log/netmgr/current); console also receives errors
+  printf '[netmgr] %s\n' "$*"
+}
+
+atomic_tmp_write() {
+  atw_dst="$1"; shift
+  atw_tmp=$(/bin/mktemp /tmp/.net.XXXXXX) || return 1
+  printf '%s' "$*" > "$atw_tmp" && chmod 644 "$atw_tmp" && mv -f "$atw_tmp" "$atw_dst" || { rm -f "$atw_tmp"; return 1; }
+}
+
+conf() { sed -n "s/^$1=//p" "$CONF" 2>/dev/null | sed -n '$p'; }
+fusslink_on() {
+  [ -x /usr/sbin/cctv-fusslink ] || return 1
+  [ "$(sed -n 's/^enabled=\([01]\).*/\1/p' "$FUSS" 2>/dev/null | sed -n '$p')" = "1" ]
+}
+state() { atomic_tmp_write /tmp/net_mode "$1
+"; }
+err_msg() { atomic_tmp_write /tmp/net_last_error "$*
+"; log "ERR: $*"; }
+request() { cat "$REQ" 2>/dev/null; }
+voice() { [ -x /usr/sbin/t23-audio ] && /usr/sbin/t23-audio voice "$1" >/dev/null 2>&1 || true; }
+
+valid_ipv4() {
+  case "$1" in
+    *[!0-9.]*|""|.*|*.) return 1 ;;
+  esac
+  vi_ifs=$IFS; IFS=.
+  set -- $1
+  IFS=$vi_ifs
+  [ "$#" -eq 4 ] || return 1
+  for vi_o in "$1" "$2" "$3" "$4"; do
+    case "$vi_o" in ""|*[!0-9]*) return 1 ;; esac
+    [ "$vi_o" -ge 0 ] && [ "$vi_o" -le 255 ] || return 1
+  done
+  return 0
+}
+
+# ---- Optional MicroSD config persistence (noexec,nosuid,nodev; zero flash writes) ----
+acquire_persist_lock() {
+  apl_i=0
+  while [ "$apl_i" -lt 20 ]; do
+    if mkdir "$PERSIST_LOCK" 2>/dev/null; then
+      printf '%s\n' "$$" > "$PERSIST_LOCK/pid" 2>/dev/null || true
+      return 0
+    fi
+    apl_p=$(cat "$PERSIST_LOCK/pid" 2>/dev/null || true)
+    if [ -n "$apl_p" ] && ! kill -0 "$apl_p" 2>/dev/null; then
+      rm -rf "$PERSIST_LOCK" 2>/dev/null || true
+      continue
+    fi
+    sleep 1
+    apl_i=$((apl_i + 1))
+  done
+  return 1
+}
+
+release_persist_lock() {
+  rm -rf "$PERSIST_LOCK" 2>/dev/null || true
+}
+
+ensure_sd_mounted() {
+  grep -q " $SD_MNT " /proc/mounts 2>/dev/null && return 0
+  for esm_dev in /dev/mmcblk0p1 /dev/mmcblk0; do
+    [ -b "$esm_dev" ] || continue
+    for esm_fs in exfat vfat; do
+      if mount -t "$esm_fs" -o rw,noexec,nosuid,nodev "$esm_dev" "$SD_MNT" 2>/dev/null; then
+        log "mounted $esm_dev ($esm_fs) at $SD_MNT for optional config persistence"
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
+sd_has_existing_config() {
+  [ -d "$SD_PERSIST" ] || return 1
+  for shc_f in wpa.conf camera.conf fusslink.conf ptz_presets.conf; do
+    [ -s "$SD_PERSIST/$shc_f" ] && return 0
+  done
+  [ -d "$SD_PERSIST/ssh" ] || [ -d "$SD_PERSIST/tls" ]
+}
+
+apply_secret_mode() {
+  asm_rel="$1"; asm_path="$2"
+  case "$asm_rel" in
+    wpa.conf|camera.conf|fusslink.conf|ssh/authorized_keys|ssh/hostkey_ed25519|tls/*.key)
+      chmod 600 "$asm_path" 2>/dev/null || true
+      ;;
+    *)
+      chmod 644 "$asm_path" 2>/dev/null || true
+      ;;
+  esac
+}
+
+load_persist_from_sd() {
+  # Returns 0 on success (SD_RESTORED_ANY=1 if files were copied), 1 if SD not mounted/locked
+  SD_RESTORED_ANY=0
+  lp_wait="${1:-4}"
+  lp_i=0
+  while [ "$lp_i" -lt "$lp_wait" ] && ! grep -q " $SD_MNT " /proc/mounts 2>/dev/null && [ ! -b /dev/mmcblk0p1 ] && [ ! -b /dev/mmcblk0 ]; do
+    sleep 1
+    lp_i=$((lp_i + 1))
+  done
+  ensure_sd_mounted || return 1
+  acquire_persist_lock || return 1
+  if [ -d "$SD_PERSIST" ]; then
+    umask 077
+    for lp_f in $PERSIST_TOP; do
+      if [ -s "$SD_PERSIST/$lp_f" ]; then
+        if cp "$SD_PERSIST/$lp_f" "$P/.$lp_f.tmp.$$" 2>/dev/null && mv -f "$P/.$lp_f.tmp.$$" "$P/$lp_f"; then
+          apply_secret_mode "$lp_f" "$P/$lp_f"
+          SD_RESTORED_ANY=1
+        else
+          rm -f "$P/.$lp_f.tmp.$$" 2>/dev/null || true
+        fi
+      fi
+    done
+    for lp_d in $PERSIST_DIRS; do
+      if [ -d "$SD_PERSIST/$lp_d" ]; then
+        mkdir -p "$P/$lp_d"
+        chmod 700 "$P/$lp_d" 2>/dev/null || true
+        for lp_sf in "$SD_PERSIST/$lp_d"/*; do
+          [ -f "$lp_sf" ] || continue
+          lp_bn=$(basename "$lp_sf")
+          case "$lp_bn" in .*|*.tmp|*.new) continue ;; esac
+          if cp "$lp_sf" "$P/$lp_d/.$lp_bn.tmp.$$" 2>/dev/null && mv -f "$P/$lp_d/.$lp_bn.tmp.$$" "$P/$lp_d/$lp_bn"; then
+            apply_secret_mode "$lp_d/$lp_bn" "$P/$lp_d/$lp_bn"
+            SD_RESTORED_ANY=1
+          else
+            rm -f "$P/$lp_d/.$lp_bn.tmp.$$" 2>/dev/null || true
+          fi
+        done
+      fi
+    done
+    # Migrate legacy top-level authorized_keys once and delete legacy copy to prevent resurrection
+    if [ -s "$SD_PERSIST/authorized_keys" ]; then
+      if [ ! -s "$P/ssh/authorized_keys" ]; then
+        mkdir -p "$P/ssh" && chmod 700 "$P/ssh"
+        if cp "$SD_PERSIST/authorized_keys" "$P/ssh/.authorized_keys.tmp.$$" 2>/dev/null && \
+           mv -f "$P/ssh/.authorized_keys.tmp.$$" "$P/ssh/authorized_keys"; then
+          chmod 600 "$P/ssh/authorized_keys" 2>/dev/null || true
+          mkdir -p "$SD_PERSIST/ssh" 2>/dev/null || true
+          cp "$P/ssh/authorized_keys" "$SD_PERSIST/ssh/.authorized_keys.tmp.$$" 2>/dev/null && \
+            mv -f "$SD_PERSIST/ssh/.authorized_keys.tmp.$$" "$SD_PERSIST/ssh/authorized_keys" && \
+            rm -f "$SD_PERSIST/authorized_keys" && sync
+          SD_RESTORED_ANY=1
+        else
+          rm -f "$P/ssh/.authorized_keys.tmp.$$" 2>/dev/null || true
+        fi
+      else
+        rm -f "$SD_PERSIST/authorized_keys" && sync
+      fi
+    fi
+    umask 022
+    log "loaded persisted config from $SD_PERSIST"
+  fi
+  : > "$SD_LOADED"
+  release_persist_lock
+  return 0
+}
+
+load_persist_from_flash() {
+  FLASH_RESTORED_ANY=0
+  [ -x /usr/sbin/t23-persist ] || return 1
+  lpf_out=$(/usr/sbin/t23-persist load 2>/dev/null || true)
+  case "$lpf_out" in
+    *'"ok":true'*'"empty":false'*)
+      FLASH_RESTORED_ANY=1
+      : > "$FLASH_LOADED"
+      : > "$SD_LOADED"
+      log "loaded persisted config from on-board SPI NOR ($lpf_out)"
+      return 0
+      ;;
+    *'"ok":true'*'"empty":true'*)
+      : > "$FLASH_LOADED"
+      return 1
+      ;;
+  esac
+  return 1
+}
+
+sync_persist_to_flash() {
+  [ -e /run/t23/factory_reset_in_progress ] && return 0
+  [ -x /usr/sbin/t23-persist ] || return 0
+  /usr/sbin/t23-persist save >/dev/null 2>&1 || log "WARN: t23-persist save failed"
+}
+
+sync_persist_to_sd() {
+  sp_nomount="${1:-}"
+  # Always commit to on-board SPI NOR flash first (zero wear if unchanged, works without MicroSD!)
+  sync_persist_to_flash
+  if [ "$sp_nomount" = "--no-mount" ]; then
+    grep -q " $SD_MNT " /proc/mounts 2>/dev/null || return 0
+  else
+    ensure_sd_mounted || return 0
+  fi
+  acquire_persist_lock || return 0
+  # Never overwrite pre-existing SD config if initial restore never ran (slow SD guard!)
+  if [ ! -f "$SD_LOADED" ] && sd_has_existing_config; then
+    log "WARN: refusing to overwrite existing $SD_PERSIST before initial restore"
+    release_persist_lock
+    return 0
+  fi
+  mkdir -p "$SD_PERSIST" 2>/dev/null || { release_persist_lock; return 0; }
+  sp_changed=0
+  for sp_f in $PERSIST_TOP; do
+    if [ -f "$P/$sp_f" ]; then
+      if [ ! -f "$SD_PERSIST/$sp_f" ] || ! cmp -s "$P/$sp_f" "$SD_PERSIST/$sp_f" 2>/dev/null; then
+        if cp "$P/$sp_f" "$SD_PERSIST/.$sp_f.tmp.$$" 2>/dev/null && mv -f "$SD_PERSIST/.$sp_f.tmp.$$" "$SD_PERSIST/$sp_f"; then
+          sp_changed=1
+        else
+          rm -f "$SD_PERSIST/.$sp_f.tmp.$$" 2>/dev/null || true
+        fi
+      fi
+    elif [ -f "$SD_PERSIST/$sp_f" ]; then
+      rm -f "$SD_PERSIST/$sp_f" && sp_changed=1
+    fi
+  done
+  for sp_d in $PERSIST_DIRS; do
+    if [ -d "$P/$sp_d" ]; then
+      mkdir -p "$SD_PERSIST/$sp_d" 2>/dev/null || continue
+      for sp_pf in "$P/$sp_d"/*; do
+        [ -f "$sp_pf" ] || continue
+        sp_bn=$(basename "$sp_pf")
+        case "$sp_bn" in .*|*.tmp|*.new) continue ;; esac
+        if [ ! -f "$SD_PERSIST/$sp_d/$sp_bn" ] || ! cmp -s "$sp_pf" "$SD_PERSIST/$sp_d/$sp_bn" 2>/dev/null; then
+          if cp "$sp_pf" "$SD_PERSIST/$sp_d/.$sp_bn.tmp.$$" 2>/dev/null && mv -f "$SD_PERSIST/$sp_d/.$sp_bn.tmp.$$" "$SD_PERSIST/$sp_d/$sp_bn"; then
+            sp_changed=1
+          else
+            rm -f "$SD_PERSIST/$sp_d/.$sp_bn.tmp.$$" 2>/dev/null || true
+          fi
+        fi
+      done
+      for sp_sf in "$SD_PERSIST/$sp_d"/*; do
+        [ -f "$sp_sf" ] || continue
+        sp_bn=$(basename "$sp_sf")
+        case "$sp_bn" in .*) continue ;; esac
+        if [ ! -f "$P/$sp_d/$sp_bn" ]; then
+          rm -f "$sp_sf" && sp_changed=1
+        fi
+      done
+    elif [ -d "$SD_PERSIST/$sp_d" ]; then
+      rm -rf "$SD_PERSIST/$sp_d" && sp_changed=1
+    fi
+  done
+  : > "$SD_LOADED"
+  [ "$sp_changed" = "1" ] && sync
+  release_persist_lock
+  return 0
+}
+
+maybe_late_sd_restore() {
+  [ -f "$SD_LOADED" ] && return 1
+  if [ -b /dev/mmcblk0p1 ] || [ -b /dev/mmcblk0 ]; then
+    if load_persist_from_sd 0 && [ "$SD_RESTORED_ANY" = "1" ]; then
+      log "late SD restore loaded config; restarting onvifd to enforce settings/auth"
+      hostname "$(cam_name)" 2>/dev/null || true
+      killall onvifd 2>/dev/null || true
+      return 0
+    fi
+  fi
+  return 1
+}
+
+cam_name() {
+  cn_n=$(conf name)
+  if [ -z "$cn_n" ]; then
+    cn_tail=$(tr -d ':\n' < "/sys/class/net/$IF/address" 2>/dev/null | tail -c 4)
+    cn_n="cctv-${cn_tail:-t23}"
+  fi
+  printf '%s\n' "$cn_n"
+}
+
+case "${1:-}" in
+  --restore-persist)
+    if ! load_persist_from_flash; then
+      load_persist_from_sd 4 || true
+      # If legacy SD config was imported while SPI NOR was blank, seed SPI NOR immediately
+      if [ "${SD_RESTORED_ANY:-0}" = "1" ]; then
+        sync_persist_to_flash
+      fi
+    fi
+    hostname "$(cam_name)" 2>/dev/null || true
+    exit 0
+    ;;
+  --sync-persist)
+    sync_persist_to_sd
+    exit 0
+    ;;
+esac
+
+# ---- Wi-Fi helpers ----
+wpa_val() {
+  /usr/sbin/wpa_cli -p /run/wpa_supplicant -i "$IF" status 2>/dev/null | sed -n "s/^$1=//p" | sed -n '1p'
+}
+
+associated() {
+  # Strict check: requires completed 4-way handshake (used during connect & try_network)
+  as_m=$(wpa_val mode)
+  [ "$as_m" = "AP" ] && return 1
+  [ "$(wpa_val wpa_state)" = "COMPLETED" ] || return 1
+  as_b=$(wpa_val bssid)
+  [ -n "$as_b" ] && [ "$as_b" != "00:00:00:00:00:00" ]
+}
+
+associated_steady() {
+  # Steady-state check: tolerates transient GROUP_HANDSHAKE GTK rekeys while online
+  as_m=$(wpa_val mode)
+  [ "$as_m" = "AP" ] && return 1
+  case "$(wpa_val wpa_state)" in
+    COMPLETED|GROUP_HANDSHAKE)
+      as_b=$(wpa_val bssid)
+      [ -n "$as_b" ] && [ "$as_b" != "00:00:00:00:00:00" ] && return 0
+      ;;
+  esac
+  return 1
+}
+
+ap_up() {
+  [ "$(wpa_val mode)" = "AP" ] && [ "$(wpa_val wpa_state)" = "COMPLETED" ]
+}
+
+ap_alive() {
+  aa_p=$(cat "$AP_PID" 2>/dev/null) || return 1
+  [ -n "$aa_p" ] && [ -r "/proc/$aa_p/cmdline" ] && tr '\0' '\n' < "/proc/$aa_p/cmdline" 2>/dev/null | grep -q 'wpa_supplicant'
+}
+
+udhcpc_alive() {
+  ua_p=$(cat /var/run/udhcpc.pid 2>/dev/null) || return 1
+  [ -n "$ua_p" ] && [ -r "/proc/$ua_p/cmdline" ] && tr '\0' '\n' < "/proc/$ua_p/cmdline" 2>/dev/null | grep -q 'udhcpc'
+}
+
+has_ip() {
+  hi_ip=$(ifconfig "$IF" 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p' | sed -n '1p')
+  case "$hi_ip" in ""|0.0.0.0|192.168.4.1) return 1 ;; *) return 0 ;; esac
+}
+
+contain_lan() {
+  if [ "$(conf internet)" = "1" ] || fusslink_on; then return 0; fi
+  while route del default 2>/dev/null; do :; done
+  if [ -s /tmp/resolv.conf ]; then
+    atomic_tmp_write /tmp/resolv.conf ""
+  fi
+}
+
+stop_wifi() {
+  killall udhcpc wpa_supplicant 2>/dev/null || true
+  rm -f "$AP_PID" /var/run/udhcpc.pid /run/wpa_supplicant/"$IF"
+  sleep 1
+  ifconfig "$IF" 0.0.0.0 down 2>/dev/null || true
+  sleep 1
+}
+
+wpa_start_sta() {
+  ws_cfg="$1"
+  stop_wifi
+  chmod 700 "$NETDIR"
+  (
+    umask 077
+    {
+      printf 'ctrl_interface=/run/wpa_supplicant\n'
+      grep -Ev '^[[:space:]]*(ctrl_interface|update_config)[[:space:]]*=' "$ws_cfg"
+    } > "$NETDIR/.wpa.conf.tmp.$$"
+    mv -f "$NETDIR/.wpa.conf.tmp.$$" "$NETDIR/wpa.conf"
+  )
+  chmod 600 "$NETDIR/wpa.conf"
+  ifconfig "$IF" up 2>/dev/null || true
+  /usr/sbin/wpa_supplicant -B -D nl80211,wext -i "$IF" -c "$NETDIR/wpa.conf" >/dev/null 2>&1
+}
+
+ip_start() {
+  killall udhcpc 2>/dev/null || true
+  rm -f /var/run/udhcpc.pid
+  is_hn=$(cam_name)
+  hostname "$is_hn" 2>/dev/null || true
+  if [ "$(conf net_mode)" = "static" ]; then
+    is_sip=$(conf ip); is_smask=$(conf mask); is_gw=$(conf gw); is_dns=$(conf dns)
+    if valid_ipv4 "$is_sip" && valid_ipv4 "$is_smask"; then
+      while route del default 2>/dev/null; do :; done
+      if ifconfig "$IF" "$is_sip" netmask "$is_smask" up 2>/dev/null; then
+        if [ -n "$is_gw" ] && valid_ipv4 "$is_gw"; then
+          atomic_tmp_write /tmp/gateway "$is_gw
+"
+        else
+          rm -f /tmp/gateway
+          is_gw=""
+        fi
+        if [ -n "$is_dns" ]; then
+          atomic_tmp_write /tmp/dns "$is_dns
+"
+        else
+          rm -f /tmp/dns
+        fi
+        is_tmpr=$(/bin/mktemp /tmp/.res.XXXXXX) || return 1
+        : > "$is_tmpr"
+        if [ "$(conf internet)" = "1" ] || fusslink_on; then
+          [ -n "$is_gw" ] && route add default gw "$is_gw" dev "$IF" 2>/dev/null || true
+          set -f
+          for is_d in $is_dns; do
+            valid_ipv4 "$is_d" && printf 'nameserver %s\n' "$is_d" >> "$is_tmpr"
+          done
+          set +f
+        fi
+        chmod 644 "$is_tmpr"
+        mv -f "$is_tmpr" /tmp/resolv.conf
+        log "static IP $is_sip"
+        return 0
+      fi
+    fi
+    log "WARN: invalid static IP config; falling back to DHCP"
+  fi
+  /sbin/udhcpc -i "$IF" -b -t 5 -T 3 -A 5 -x "hostname:$is_hn" -p /var/run/udhcpc.pid \
+    -s /etc/udhcpc-lan.script >/dev/null 2>&1
+}
+
+wait_link() {
+  wl_lim="$1"
+  wl_i=0
+  wl_ip_started=0
+  while [ "$wl_i" -lt "$wl_lim" ]; do
+    if associated; then
+      if [ "$wl_ip_started" = "0" ]; then
+        ip_start
+        wl_ip_started=1
+      fi
+      has_ip && return 0
+    elif [ "$wl_i" -ge 4 ] && ! pidof wpa_supplicant >/dev/null 2>&1; then
+      log "wpa_supplicant exited early during connect"
+      return 1
+    fi
+    [ -n "$(request)" ] && return 2
+    sleep 1
+    wl_i=$((wl_i + 1))
+  done
+  return 1
+}
+
+scan_networks() {
+  state scanning
+  stop_wifi
+  rm -f /tmp/scan_done
+  ( umask 077; printf 'ctrl_interface=/run/wpa_supplicant\n' > "$NETDIR/wpa-scan.conf" )
+  ifconfig "$IF" up 2>/dev/null || true
+  /usr/sbin/wpa_supplicant -B -D nl80211,wext -i "$IF" -c "$NETDIR/wpa-scan.conf" >/dev/null 2>&1 || true
+  sleep 1
+  /usr/sbin/wpa_cli -p /run/wpa_supplicant -i "$IF" scan >/dev/null 2>&1 || true
+  sc_i=0
+  while [ "$sc_i" -lt 8 ] && [ ! -f /tmp/scan_done ]; do
+    sleep 1
+    sc_i=$((sc_i + 1))
+  done
+  killall wpa_supplicant 2>/dev/null || true
+  rm -f /run/wpa_supplicant/"$IF"
+  sleep 1
+}
+
+ap_start() {
+  stop_wifi
+  (
+    umask 077
+    /usr/sbin/t23-wifi write-ap "CCTV-Setup-T23" "$NETDIR/wpa_ap.conf" >/dev/null 2>&1 || \
+      printf 'ctrl_interface=/run/wpa_supplicant\nap_scan=2\nnetwork={\n\tssid="CCTV-Setup-T23"\n\tmode=2\n\tfrequency=2437\n\tkey_mgmt=NONE\n}\n' > "$NETDIR/wpa_ap.conf"
+  )
+  ifconfig "$IF" 0.0.0.0 up 2>/dev/null || true
+  /usr/sbin/wpa_supplicant -B -D nl80211,wext -i "$IF" -c "$NETDIR/wpa_ap.conf" -P "$AP_PID" >/dev/null 2>&1
+  ap_i=0
+  until ap_up || [ "$ap_i" -ge 12 ]; do
+    sleep 1
+    ap_i=$((ap_i + 1))
+  done
+  ifconfig "$IF" 192.168.4.1 netmask 255.255.255.0 up
+  log "AP ready: $(/usr/sbin/wpa_cli -p /run/wpa_supplicant -i "$IF" status 2>/dev/null | tr '\n' ' ')"
+}
+
+PING_OK_EVER=
+PING_FAILS=0
+PING_HIST=
+ping_router() {
+  pg_gw=$(cat /tmp/gateway 2>/dev/null)
+  [ -n "$pg_gw" ] || return 0
+  pg_ms=$(ping -c 1 -W 2 "$pg_gw" 2>/dev/null | sed -n 's/.*time=\([0-9.]*\) *ms.*/\1/p' | sed -n '1p')
+  if [ -n "$pg_ms" ]; then
+    PING_OK_EVER=1; PING_FAILS=0; pg_ok=1
+  else
+    PING_FAILS=$((PING_FAILS + 1)); pg_ok=0; pg_ms="-"
+  fi
+  PING_HIST="$PING_HIST$pg_ok"
+  [ "${#PING_HIST}" -gt 30 ] && PING_HIST=${PING_HIST#?}
+  pg_lost=$(printf '%s' "$PING_HIST" | tr -cd '0' | wc -c)
+  atomic_tmp_write /tmp/net_ping "$(printf 'gateway=%s last_ms=%s sent=%s lost=%s fails_in_row=%s answered_before=%s\n' \
+    "$pg_gw" "$pg_ms" "${#PING_HIST}" "$pg_lost" "$PING_FAILS" "${PING_OK_EVER:-0}")
+"
+}
+
+try_network() {
+  state connecting
+  touch "$NETDIR/trying"
+  tn_ssid=$(sed -n 's/^#ssid=//p' "$WPA_TRY" 2>/dev/null | sed -n '1p')
+  [ -n "$tn_ssid" ] || tn_ssid="(Wi-Fi)"
+  log "trying network \"$tn_ssid\""
+  voice wifi_connecting
+  stop_wifi
+  wpa_start_sta "$WPA_TRY"
+  wait_link 50
+  tn_rc=$?
+  rm -f "$NETDIR/trying"
+  if [ "$tn_rc" = "0" ]; then
+    # 2-second stability check before committing new credentials (guards against immediate deauth/bad static IP)
+    sleep 2
+    if associated && has_ip; then
+      mv -f "$WPA_TRY" "$WPA"
+      chmod 600 "$WPA"
+      rm -f /tmp/net_last_error
+      sync_persist_to_sd
+      log "joined \"$tn_ssid\" ($(ifconfig "$IF" | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p'))"
+      touch /run/t23/wifi_announced
+      voice wifi_connected
+      return 0
+    fi
+  fi
+  [ "$tn_rc" = "2" ] && return 1
+  if associated; then
+    err_msg "Joined \"$tn_ssid\" but received no IP address from router"
+  else
+    err_msg "Could not join \"$tn_ssid\" - check Wi-Fi password or 2.4 GHz signal"
+  fi
+  rm -f "$WPA_TRY"
+  voice wifi_failed
+  return 1
+}
+
+station_mode() {
+  st_reuse="${1:-}"
+  PING_OK_EVER=; PING_FAILS=0; PING_HIST=; rm -f /tmp/net_ping
+  [ -s "$WPA" ] || return 0
+  if [ "$st_reuse" != "reuse" ] || ! associated_steady || ! has_ip; then
+    state connecting
+    stop_wifi
+    wpa_start_sta "$WPA"
+    wait_link 40
+    [ "$?" = "2" ] && return 0
+  fi
+  st_ticks=0
+  while true; do
+    [ -s "$WPA" ] || return 0
+    case "$(request)" in try|reload) return 0 ;; esac
+    if maybe_late_sd_restore; then return 0; fi
+    contain_lan
+    if has_ip && associated_steady; then
+      state station
+      ping_router
+      if [ "$PING_OK_EVER" = "1" ] && [ "$PING_FAILS" -ge 12 ]; then
+        log "router unreachable for 12 consecutive pings - reconnecting Wi-Fi"
+        PING_FAILS=0
+        state connecting
+        wpa_start_sta "$WPA"
+        wait_link 30
+        [ "$?" = "2" ] && return 0
+      fi
+    else
+      state connecting
+      if associated_steady; then
+        if ! has_ip; then
+          if [ "$(conf net_mode)" = "static" ] || ! udhcpc_alive; then
+            ip_start
+          fi
+        fi
+      else
+        log "lost Wi-Fi association - reconnecting"
+        wpa_start_sta "$WPA"
+        wait_link 30
+        [ "$?" = "2" ] && return 0
+      fi
+    fi
+    if [ $((st_ticks % 30)) = 0 ]; then
+      sync_persist_to_sd
+    fi
+    st_ticks=$((st_ticks + 10))
+    for _ in 1 2 3 4 5; do
+      [ -s "$REQ" ] && break
+      sleep 2
+    done
+  done
+}
+
+stop_qrsetup() {
+  sq_p=$(cat /run/t23/qrsetup.pid 2>/dev/null || true)
+  if [ -n "$sq_p" ] && [ -r "/proc/$sq_p/cmdline" ] && tr '\0' '\n' < "/proc/$sq_p/cmdline" 2>/dev/null | grep -q 't23-qrsetup'; then
+    kill "$sq_p" 2>/dev/null || true
+  fi
+  rm -f /run/t23/qr_scan.req
+}
+
+setup_mode() {
+  scan_networks
+  state setup
+  ap_start
+  voice setup_ap
+  if [ -x /usr/sbin/t23-qrsetup ]; then
+    /usr/sbin/t23-qrsetup --setup-mode --timeout 600 </dev/null >/dev/null 2>&1 &
+  fi
+  ap_ticks=0
+  while true; do
+    if [ "$(request)" = "try" ] && [ -s "$WPA_TRY" ]; then
+      stop_qrsetup
+      stop_wifi
+      return 0
+    fi
+    if maybe_late_sd_restore && [ -s "$WPA" ]; then
+      stop_qrsetup
+      stop_wifi
+      return 0
+    fi
+    sleep 2
+    ap_ticks=$((ap_ticks + 2))
+    if [ $((ap_ticks % 20)) = 0 ] && ! ap_alive; then
+      log "setup AP exited - restarting"
+      ap_start
+    fi
+  done
+}
+
+# Wait briefly for wlan0 to appear
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  [ -d "/sys/class/net/$IF" ] && break
+  sleep 1
+done
+
+if [ ! -d "/sys/class/net/$IF" ]; then
+  log "WARN: $IF not found; entering standby"
+  state setup
+  while [ ! -d "/sys/class/net/$IF" ]; do sleep 5; done
+fi
+
+# Ensure persisted config is loaded if not already restored synchronously in rcS
+if [ ! -f "$FLASH_LOADED" ]; then
+  if ! load_persist_from_flash; then
+    [ -f "$SD_LOADED" ] || load_persist_from_sd 4 || true
+    [ "${SD_RESTORED_ANY:-0}" = "1" ] && sync_persist_to_flash
+  fi
+fi
+# Install TERM/INT trap ONLY AFTER initial restore, and never re-mount SD on shutdown
+trap 'sync_persist_to_sd --no-mount; exit 0' TERM INT
+rm -f "$REQ" /tmp/net_last_error
+hostname "$(cam_name)" 2>/dev/null || true
+
+# First boot voice cue if already configured for STA
+if [ -s "$WPA" ]; then
+  voice ready
+fi
+
+while true; do
+  r=$(request)
+  rm -f "$REQ"
+  if [ "$r" = "try" ] && [ -s "$WPA_TRY" ]; then
+    try_network && { station_mode reuse; continue; }
+    [ -s "$WPA" ] && { station_mode; continue; }
+    setup_mode
+    continue
+  fi
+  if [ "$r" = "reload" ] && [ -s "$WPA" ] && associated_steady; then
+    sync_persist_to_sd
+    ip_start
+    contain_lan
+    station_mode reuse
+    continue
+  fi
+  if [ -s "$WPA" ]; then
+    station_mode
+  else
+    setup_mode
+  fi
+done

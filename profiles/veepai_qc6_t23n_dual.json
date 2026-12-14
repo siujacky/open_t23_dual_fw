@@ -1,0 +1,187 @@
+{
+  "schema_version": "1.0",
+  "profile_id": "veepai_qc6_t23n_dual",
+  "device_class": "camera",
+  "vendor": "VStarcam / VeePai / O-KAM",
+  "model": "O-KAM QC6 (VP080S-JB7A2-XJG)",
+  "soc": {
+    "family": "ingenic-t23",
+    "model": "t23n",
+    "arch": "mipsel",
+    "isa": "mips32r1",
+    "kernel_vermagic": "3.10.14__isvp_pike_1.0__ preempt mod_unload MIPS32_R1 32BIT",
+    "ram_total_mib": 64,
+    "ram_linux_mib": 42,
+    "ram_rmem_mib": 22,
+    "rmem_base": "0x2A00000"
+  },
+  "flash": {
+    "chip": "XMC XM25QH64C",
+    "jedec_id": "20 40 17",
+    "size_bytes": 8388608,
+    "in_circuit_read_voltage": "1.8",
+    "write_protect": {
+      "device": "/dev/jz_sfc",
+      "ioctl_lock": 1,
+      "ioctl_unlock": 2,
+      "protected_region": "0x000000-0x3FFFFF"
+    },
+    "partitions": [
+      {
+        "mtd": "mtd0",
+        "name": "boot",
+        "offset": "0x000000",
+        "size": 262144,
+        "protected": true
+      },
+      {
+        "mtd": "mtd1",
+        "name": "kernel",
+        "offset": "0x040000",
+        "size": 1409024,
+        "protected": true
+      },
+      {
+        "mtd": "mtd2",
+        "name": "root",
+        "offset": "0x198000",
+        "size": 3211264,
+        "protected": false
+      },
+      {
+        "mtd": "mtd3",
+        "name": "system",
+        "offset": "0x4A8000",
+        "size": 3047424,
+        "protected": false
+      },
+      {
+        "mtd": "mtd4",
+        "name": "www",
+        "offset": "0x790000",
+        "size": 196608,
+        "protected": false
+      },
+      {
+        "mtd": "mtd5",
+        "name": "param",
+        "offset": "0x7C0000",
+        "size": 262144,
+        "protected": true
+      }
+    ]
+  },
+  "sensors": {
+    "count": 2,
+    "mipi_switch_gpio": 7,
+    "reset_gpio": 18,
+    "pwdn_gpio": -1,
+    "mclk_hz": 27000000,
+    "isp_clk_hz": 153000000,
+    "isp_clka_hz": 416000000,
+    "supported_pairs": [
+      {
+        "name": "gc1084_double",
+        "primary_i2c": "0x37",
+        "secondary_i2c": "0x3F",
+        "chip_id": "0x1084",
+        "iq_files": [
+          "gc1084-t23.bin",
+          "gc1084s1-t23.bin"
+        ]
+      },
+      {
+        "name": "os02n10_double",
+        "primary_i2c": "0x3C",
+        "secondary_i2c": "0x3D",
+        "chip_id": "0x53024E10",
+        "iq_files": [
+          "os02n10-t23.bin",
+          "os02n10s1-t23.bin"
+        ]
+      }
+    ]
+  },
+  "ptz_and_ircut": {
+    "controller_ic": "TMI8150B",
+    "driver_device": "/dev/key_gpio",
+    "i2c_bus": 2,
+    "i2c_gpio_sda": 52,
+    "i2c_gpio_scl": 53,
+    "i2c_addr_7bit": "0x20",
+    "chip_id_reg": "0x1D",
+    "chip_id_val": "0x53",
+    "h_max_step": 6300,
+    "h_mid_step": 3150,
+    "h_dir": 1,
+    "v_max_step": 1800,
+    "v_mid_step": 1100,
+    "v_dir": 1,
+    "privacy_pos_dir": 0,
+    "privacy_pos_offset": 700,
+    "ircut_via_tmi_ioctl": 98,
+    "ircut_regs": [
+      "0x15",
+      "0x16",
+      "0x17"
+    ],
+    "pan_span_deg": 355.0,
+    "tilt_span_deg": 90.0,
+    "tilt_zero_pitch_deg": 10.0,
+    "hfov_deg": 66.0
+  },
+  "gpios": {
+    "mipi_switch": 7,
+    "sensor_reset": 18,
+    "i2c2_sda": 52,
+    "i2c2_scl": 53,
+    "white_led_family_ref": 50,
+    "ircut_gpio_fallback_a": 57,
+    "ircut_gpio_fallback_b": 58,
+    "mmc0_cd_family_ref": 59,
+    "mmc0_pwr_family_ref": 60,
+    "ir850_led_family_ref": 61,
+    "wlan_pwr_family_ref": 62,
+    "speaker_pa": 63
+  },
+  "audio": {
+    "device": "/dev/dsp",
+    "internal_codec": true,
+    "sample_rate_hz": 16000,
+    "mic_mono_channel": 2,
+    "spk_gpio": 63,
+    "spk_active_high": true,
+    "input_base_vol": 125,
+    "input_aigain": 25,
+    "output_base_vol": 120,
+    "output_aigain": 28,
+    "full_duplex": true,
+    "siren": true
+  },
+  "wireless": {
+    "primary_chip": "AIC8800DC / AIC8800D80",
+    "bus": "usb",
+    "modules": [
+      "aic_load_fw.ko",
+      "aic8800_fdrv.ko"
+    ],
+    "fw_dir": "/addfs/wifi",
+    "ble_disabled_in_open_fw": true
+  },
+  "capabilities": {
+    "proto": "udcp/1",
+    "dual_lens": true,
+    "ptz": true,
+    "floodlight": true,
+    "rgb_status_led": false,
+    "ir_cut": true,
+    "ir_led": true,
+    "two_way_audio": true,
+    "siren": true,
+    "one_key_call_button": true,
+    "sdcard": true,
+    "spi_nor_persist": "mtd5_ab_t23p",
+    "qr_setup": true,
+    "pano360": true
+  }
+}

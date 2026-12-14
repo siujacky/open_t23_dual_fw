@@ -1,0 +1,7 @@
+proc  /proc        proc   defaults                              0 0
+sysfs /sys         sysfs  defaults                              0 0
+devpts /dev/pts    devpts defaults,gid=5,mode=620               0 0
+tmpfs /tmp         tmpfs  mode=1777,size=8m,noexec,nosuid,nodev 0 0
+tmpfs /run         tmpfs  mode=0755,nosuid,nodev                0 0
+tmpfs /var         tmpfs  mode=0755,size=2m,nosuid,nodev,noexec 0 0
+tmpfs /mnt/persist tmpfs  mode=0755,size=2m,nosuid,nodev,noexec 0 0

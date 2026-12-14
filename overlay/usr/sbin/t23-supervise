@@ -1,0 +1,419 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# t23-supervise - Lightweight POSIX daemon supervisor with svlogd log rotation and UID 65534 drop.
+# Supervises: openimp-tuningd, t23-capture, vf-rtspd, onvifd, t23-netmgr,
+#             cctv-mediad (-u 65534), cctv-tlsd (--uid 65534 + IP/hostname SAN sync),
+#             dropbear (key-only SSH, dynamic + session revocation), and
+#             cctv-fusslink (--uid 65534, dynamic when enabled=1).
+
+export PATH=/system/system/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+P=/mnt/persist/cctv
+CONF=$P/camera.conf
+FUSS=$P/fusslink.conf
+WPA=$P/wpa.conf
+LOG_BASE=/var/log
+SUP_DIR=/run/t23/sup
+OTA_FLAG=/run/t23/ota_active
+
+mkdir -p "$SUP_DIR" "$LOG_BASE" /var/run /run/t23 "$P"
+
+prep_log() {
+  mkdir -p "$LOG_BASE/$1"
+  printf 's32768\nn1\n' > "$LOG_BASE/$1/config"
+}
+
+conf_last() {
+  sed -n "s/^$1=//p" "$2" 2>/dev/null | sed -n '$p'
+}
+
+in_setup() {
+  [ ! -s "$WPA" ] || [ "$(cat /tmp/net_mode 2>/dev/null)" = "setup" ]
+}
+
+mediad_disabled() {
+  [ -e /run/cctv-mediad.off ] || [ "$(conf_last mediad "$CONF")" = "0" ]
+}
+
+fusslink_disabled() {
+  [ "$(conf_last enabled "$FUSS")" != "1" ]
+}
+
+get_name() {
+  gn_n=$(sed -n 's/^name=\([a-z0-9-]*\)$/\1/p' "$CONF" 2>/dev/null | sed -n '$p')
+  [ -n "$gn_n" ] && printf '%s\n' "$gn_n" || hostname 2>/dev/null || printf 'open-t23-dual\n'
+}
+
+get_ip() {
+  /sbin/ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p' | sed -n '1p'
+}
+
+pid_matches() {
+  pm_p="$1"; pm_pat="$2"
+  [ -n "$pm_p" ] && [ -r "/proc/$pm_p/cmdline" ] && tr '\0' '\n' < "/proc/$pm_p/cmdline" 2>/dev/null | grep -q "$pm_pat"
+}
+
+stop_pid_wait() {
+  spw_p="$1"; spw_pat="$2"; spw_sec="${3:-3}"
+  pid_matches "$spw_p" "$spw_pat" || return 0
+  kill "$spw_p" 2>/dev/null || true
+  spw_i=0
+  while [ "$spw_i" -lt "$spw_sec" ] && pid_matches "$spw_p" "$spw_pat"; do
+    sleep 1
+    spw_i=$((spw_i + 1))
+  done
+  pid_matches "$spw_p" "$spw_pat" && kill -9 "$spw_p" 2>/dev/null || true
+  return 0
+}
+
+sup_alive() {
+  sa_p=$(cat "$SUP_DIR/$1.pid" 2>/dev/null) || return 1
+  pid_matches "$sa_p" 't23-supervise'
+}
+
+# ---- Simple always-on supervised service ----
+loop_simple() {
+  svc="$1"; nic="$2"; oom="$3"; shift 3
+  prep_log "$svc"
+  while [ ! -f "$OTA_FLAG" ]; do
+    (
+      [ -n "$oom" ] && echo "$oom" > /proc/self/oom_score_adj 2>/dev/null || true
+      exec nice -n "$nic" "$@"
+    ) </dev/null 2>&1 | /usr/sbin/svlogd -tt "$LOG_BASE/$svc"
+    [ -f "$OTA_FLAG" ] && break
+    sleep 2
+  done
+}
+
+# ---- cctv-mediad (:8081, UID 65534 nobody + CAP_DAC_READ_SEARCH, honors mediad=0 & setup) ----
+loop_mediad() {
+  prep_log mediad
+  pidf=/run/cctv-mediad.pid
+  while [ ! -f "$OTA_FLAG" ]; do
+    while [ ! -f "$OTA_FLAG" ] && (in_setup || mediad_disabled); do sleep 3; done
+    [ -f "$OTA_FLAG" ] && break
+    rm -f "$pidf"
+    sh -c 'echo $$ > "$1"; echo 800 > /proc/self/oom_score_adj 2>/dev/null || true; shift; exec "$@"' _ "$pidf" \
+      nice -n 5 /usr/sbin/cctv-mediad -p 8081 -r 127.0.0.1:554 -u 65534 </dev/null 2>&1 | /usr/sbin/svlogd -tt "$LOG_BASE/mediad" &
+    pipe_p=$!
+    j=0
+    while [ "$j" -lt 10 ] && [ ! -s "$pidf" ]; do sleep 1; j=$((j + 1)); done
+    p=$(cat "$pidf" 2>/dev/null)
+    while pid_matches "$p" 'cctv-mediad'; do
+      if [ -f "$OTA_FLAG" ] || in_setup || mediad_disabled; then
+        stop_pid_wait "$p" 'cctv-mediad' 3
+        break
+      fi
+      sleep 3
+    done
+    stop_pid_wait "$p" 'cctv-mediad' 1
+    wait "$pipe_p" 2>/dev/null || true
+    rm -f "$pidf"
+    [ -f "$OTA_FLAG" ] && break
+    sleep 2
+  done
+}
+
+# ---- cctv-tlsd (:443, UID 65534 nobody, persisted ECDSA P-256 CA + dynamic IP/hostname SAN) ----
+loop_tlsd() {
+  prep_log tlsd
+  pidf=/run/cctv-tlsd.pid
+  certdir=$P/tls
+  pubca=/tmp/cctv-ca.crt
+  i=0
+  while [ "$i" -lt 60 ] && [ ! -f "$OTA_FLAG" ]; do
+    [ -n "$(get_ip)" ] && break
+    sleep 1
+    i=$((i + 1))
+  done
+  while [ ! -f "$OTA_FLAG" ]; do
+    mkdir -p "$certdir"
+    chmod 700 "$certdir" 2>/dev/null || true
+    for kf in "$certdir"/*.key; do [ -f "$kf" ] && chmod 600 "$kf" 2>/dev/null || true; done
+    nm=$(get_name)
+    cur_ip=$(get_ip)
+    rm -f "$pidf"
+    sh -c 'echo $$ > "$1"; echo 800 > /proc/self/oom_score_adj 2>/dev/null || true; shift; exec "$@"' _ "$pidf" \
+      nice -n 5 /usr/sbin/cctv-tlsd --cert-dir "$certdir" --pub-ca "$pubca" --listen 0.0.0.0:443 \
+      --http-backend 127.0.0.1:80 --ws-backend 127.0.0.1:8081 --name "$nm" --uid 65534 \
+      </dev/null 2>&1 | /usr/sbin/svlogd -tt "$LOG_BASE/tlsd" &
+    pipe_p=$!
+    j=0
+    while [ "$j" -lt 20 ] && [ ! -s "$pidf" ]; do sleep 1; j=$((j + 1)); done
+    p=$(cat "$pidf" 2>/dev/null)
+    while pid_matches "$p" 'cctv-tlsd'; do
+      if [ -f "$OTA_FLAG" ]; then
+        stop_pid_wait "$p" 'cctv-tlsd' 3
+        break
+      fi
+      sleep 5
+      new_ip=$(get_ip)
+      new_nm=$(get_name)
+      if [ -n "$new_ip" ] && [ "$new_ip" != "$cur_ip" ]; then
+        stop_pid_wait "$p" 'cctv-tlsd' 3
+        break
+      fi
+      if [ "$new_nm" != "$nm" ]; then
+        stop_pid_wait "$p" 'cctv-tlsd' 3
+        break
+      fi
+    done
+    stop_pid_wait "$p" 'cctv-tlsd' 1
+    wait "$pipe_p" 2>/dev/null || true
+    rm -f "$pidf"
+    [ -f "$OTA_FLAG" ] && break
+    sleep 1
+  done
+}
+
+# ---- Dropbear key-only SSH (:22, OFF by default, Ed25519 hostkey, session revocation) ----
+ssh_pipe_p=""
+ssh_state() { printf '%s\n' "$*" > /tmp/ssh_state; }
+ssh_say()   { ssh_state "$*"; printf '[ssh] %s\n' "$*" > /dev/console 2>/dev/null || true; }
+ssh_enabled() { [ "$(conf_last ssh "$CONF")" = "1" ]; }
+ssh_has_key() { tr '\r' '\n' < "$P/ssh/authorized_keys" 2>/dev/null | grep -q '^[^#[:space:]]'; }
+ssh_is_ours() { [ -n "$1" ] && [ -r "/proc/$1/cmdline" ] && tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null | grep -qx '/usr/sbin/dropbear'; }
+ssh_alive()   { sa_p=$(cat /var/run/dropbear.pid 2>/dev/null) && [ -n "$sa_p" ] && ssh_is_ours "$sa_p"; }
+ssh_all_pids() {
+  for sp_d in /proc/[0-9]*; do
+    [ -r "$sp_d/cmdline" ] || continue
+    if tr '\0' '\n' < "$sp_d/cmdline" 2>/dev/null | grep -qx '/usr/sbin/dropbear'; then
+      printf '%s\n' "${sp_d#/proc/}"
+    fi
+  done
+}
+ssh_end_pids() {
+  sep_sig="$1"; shift
+  for sep_p in "$@"; do
+    ssh_is_ours "$sep_p" || continue
+    kill -"$sep_sig" -"$sep_p" 2>/dev/null || kill -"$sep_sig" "$sep_p" 2>/dev/null || true
+  done
+}
+ssh_no_gw() {
+  sng_m=$(stat -c %a "$1" 2>/dev/null) || return 1
+  [ $((0$sng_m & 022)) = 0 ] || chmod go-w "$1"
+}
+ssh_mode() {
+  [ "$(stat -c %a "$2" 2>/dev/null)" = "$1" ] || chmod "$1" "$2"
+}
+ssh_reap_pipe() {
+  if [ -n "$ssh_pipe_p" ]; then
+    wait "$ssh_pipe_p" 2>/dev/null || true
+    ssh_pipe_p=""
+  fi
+}
+ssh_prepare() {
+  D="$P/ssh"; KEYS="$D/authorized_keys"; HK="$D/hostkey_ed25519"
+  prep_log ssh
+  ssh_no_gw / && ssh_no_gw /mnt && ssh_no_gw /mnt/persist && ssh_no_gw "$P" || { ssh_say "cannot fix folder permissions"; return 1; }
+  mkdir -p "$D" && ssh_mode 700 "$D" && ssh_mode 600 "$KEYS" || { ssh_say "cannot set up $D"; return 1; }
+  hk=0
+  for _ in 1 2 3; do
+    [ -e "$HK" ] || break
+    /usr/sbin/dropbearkey -y -f "$HK" >/dev/null 2>&1 && { hk=1; break; }
+    sleep 1
+  done
+  if [ "$hk" = "0" ]; then
+    [ -e "$HK" ] && mv -f "$HK" "$HK.bad"
+    rm -f "$HK.new"
+    if ! /usr/sbin/dropbearkey -t ed25519 -f "$HK.new" >/dev/null 2>&1 || ! mv "$HK.new" "$HK"; then
+      rm -f "$HK.new"; ssh_say "cannot make host key"; return 1
+    fi
+    sync
+  fi
+  ssh_mode 600 "$HK"
+  pub=$(/usr/sbin/dropbearkey -y -f "$HK" 2>/dev/null | sed -n 's/^\(ssh-ed25519 [A-Za-z0-9+/=]*\).*/\1/p')
+  [ -n "$pub" ] || { ssh_say "host key unreadable"; return 1; }
+  if [ "$(cat "$HK.pub" 2>/dev/null)" != "$pub" ]; then
+    printf '%s\n' "$pub" > "$HK.pub.new" && chmod 644 "$HK.pub.new" && mv "$HK.pub.new" "$HK.pub" && sync
+  fi
+}
+ssh_stop() {
+  pids=$(ssh_all_pids)
+  [ -n "$pids" ] && { ssh_end_pids TERM $pids; sleep 1; }
+  pids=$(ssh_all_pids)
+  [ -n "$pids" ] && ssh_end_pids KILL $pids
+  ssh_reap_pipe
+  rm -f /var/run/dropbear.pid /var/run/ssh_keys.seen /var/run/ssh_keys.seen.new
+  ssh_say "off ($1)"
+}
+ssh_start_once() {
+  ssh_prepare || return 1
+  ssh_enabled && ssh_has_key && ! in_setup || return 2
+  ssh_reap_pipe
+  rm -f /var/run/dropbear.pid
+  /usr/sbin/dropbear -F -E -s -j -k -p 22 -r "$P/ssh/hostkey_ed25519" -D "$P/ssh" \
+    -P /var/run/dropbear.pid -T 3 -I 1800 -K 60 </dev/null 2>&1 | /usr/sbin/svlogd -tt "$LOG_BASE/ssh" &
+  ssh_pipe_p=$!
+  i=0
+  while [ "$i" -lt 6 ] && ! ssh_alive; do sleep 1; i=$((i + 1)); done
+  if ssh_alive; then
+    if ! ssh_enabled || in_setup; then ssh_stop "turned off while starting"; return 2; fi
+    cp "$P/ssh/authorized_keys" /var/run/ssh_keys.seen 2>/dev/null || true
+    ssh_say "running on :22"
+    return 0
+  fi
+  ssh_reap_pipe
+  ssh_say "dropbear did not start - see /var/log/ssh/current"
+  return 1
+}
+ssh_revoke_check() {
+  KEYS="$P/ssh/authorized_keys"; SEEN=/var/run/ssh_keys.seen
+  cmp -s "$KEYS" "$SEEN" 2>/dev/null && return
+  cp "$KEYS" "$SEEN.new" 2>/dev/null || return
+  if grep -vxF -f "$SEEN.new" "$SEEN" 2>/dev/null | grep -q .; then
+    sr_l=$(cat /var/run/dropbear.pid 2>/dev/null)
+    sr_victims=""
+    for sr_p in $(ssh_all_pids); do
+      [ "$sr_p" = "$sr_l" ] && continue
+      ssh_end_pids TERM "$sr_p"
+      sr_victims="$sr_victims $sr_p"
+    done
+    if [ -n "$sr_victims" ]; then
+      sleep 1
+      for sr_p in $sr_victims; do
+        ssh_is_ours "$sr_p" && ssh_end_pids KILL "$sr_p"
+      done
+    fi
+    ssh_say "running on :22 (a key was removed: open sessions ended)"
+  fi
+  mv -f "$SEEN.new" "$SEEN"
+}
+loop_ssh() {
+  ssh_state "off"
+  run=0; up=0; t=0; retry_at=0
+  [ -n "$(ssh_all_pids)" ] && run=1
+  while [ ! -f "$OTA_FLAG" ]; do
+    if ssh_enabled && ssh_has_key && ! in_setup; then
+      [ -f /var/run/ssh_keys.seen ] && ssh_revoke_check
+      if ssh_alive; then
+        run=1
+        [ "$up" = "1" ] || { cp "$P/ssh/authorized_keys" /var/run/ssh_keys.seen 2>/dev/null || true; ssh_say "running on :22"; up=1; }
+      elif [ "$t" -ge "$retry_at" ]; then
+        [ "$up" = "1" ] && ssh_say "dropbear exited - restarting"
+        ssh_reap_pipe
+        up=0; run=1
+        ssh_start_once; rc=$?
+        if [ "$rc" = "0" ]; then up=1; retry_at=0; elif [ "$rc" = "1" ]; then retry_at=$((t + 30)); fi
+      fi
+    elif [ "$run" = "1" ]; then
+      if ! ssh_enabled; then ssh_stop "disabled"
+      elif in_setup; then ssh_stop "setup hotspot open"
+      else ssh_stop "no key installed"; fi
+      run=0; up=0; retry_at=0
+    fi
+    sleep 5
+    t=$((t + 5))
+  done
+}
+
+# ---- cctv-fusslink (opt-in TLS/WSS proxy, UID 65534 nobody, dynamic on enabled=1) ----
+loop_fusslink() {
+  prep_log fusslink
+  rundir=/run/fusslink
+  pidf=$rundir/pid
+  statf=$rundir/status
+  while [ ! -f "$OTA_FLAG" ]; do
+    while [ ! -f "$OTA_FLAG" ] && (in_setup || fusslink_disabled || [ "$(cat /tmp/net_mode 2>/dev/null)" != "station" ]); do
+      sleep 3
+    done
+    [ -f "$OTA_FLAG" ] && break
+    i=0
+    while [ "$i" -lt 20 ] && [ ! -s /tmp/resolv.conf ] && [ ! -f "$OTA_FLAG" ]; do sleep 1; i=$((i + 1)); done
+    if [ "$(date +%s 2>/dev/null || echo 0)" -lt 1704067200 ] && [ -s /tmp/resolv.conf ]; then
+      /usr/sbin/ntpd -n -q -p time.cloudflare.com -p pool.ntp.org >/dev/null 2>&1 &
+      np=$!
+      j=0
+      while [ "$j" -lt 8 ] && kill -0 "$np" 2>/dev/null; do sleep 1; j=$((j + 1)); done
+      kill "$np" 2>/dev/null || true
+      wait "$np" 2>/dev/null || true
+    fi
+    mkdir -p "$rundir"
+    chown 65534:65534 "$rundir" 2>/dev/null || true
+    chmod 700 "$rundir" 2>/dev/null || true
+    rm -f "$pidf"
+    sh -c 'echo $$ > "$1"; echo 800 > /proc/self/oom_score_adj 2>/dev/null || true; shift; exec "$@"' _ "$pidf" \
+      nice -n 6 /usr/sbin/cctv-fusslink daemon --platform open-t23-dual \
+      --conf "$FUSS" --status "$statf" --pid "$pidf" --rtsp 127.0.0.1:554 --uid 65534 \
+      </dev/null 2>&1 | /usr/sbin/svlogd -tt "$LOG_BASE/fusslink" &
+    pipe_p=$!
+    j=0
+    while [ "$j" -lt 10 ] && [ ! -s "$pidf" ]; do sleep 1; j=$((j + 1)); done
+    p=$(cat "$pidf" 2>/dev/null)
+    while pid_matches "$p" 'cctv-fusslink'; do
+      if [ -f "$OTA_FLAG" ] || in_setup || fusslink_disabled; then
+        stop_pid_wait "$p" 'cctv-fusslink' 3
+        break
+      fi
+      sleep 5
+    done
+    stop_pid_wait "$p" 'cctv-fusslink' 1
+    wait "$pipe_p" 2>/dev/null || true
+    rm -f "$pidf"
+    [ -f "$OTA_FLAG" ] && break
+    sleep 3
+  done
+}
+
+spawn_sup() {
+  svc="$1"; shift
+  sup_alive "$svc" && return 0
+  "$@" </dev/null >/dev/null 2>&1 &
+  printf '%s\n' "$!" > "$SUP_DIR/$svc.pid"
+}
+
+stop_supervisors() {
+  touch "$OTA_FLAG"
+  for pf in "$SUP_DIR"/*.pid; do
+    [ -f "$pf" ] || continue
+    p=$(cat "$pf" 2>/dev/null)
+    pid_matches "$p" 't23-supervise' && kill "$p" 2>/dev/null || true
+  done
+  sleep 1
+  for pf in "$SUP_DIR"/*.pid; do
+    [ -f "$pf" ] || continue
+    p=$(cat "$pf" 2>/dev/null)
+    pid_matches "$p" 't23-supervise' && kill -9 "$p" 2>/dev/null || true
+    rm -f "$pf"
+  done
+}
+
+case "${1:-}" in
+  start)
+    rm -f "$OTA_FLAG"
+    [ -x /usr/sbin/openimp-tuningd ] && spawn_sup tuningd loop_simple tuningd 0 "" /usr/sbin/openimp-tuningd
+    [ -x /usr/sbin/t23-capture ]     && spawn_sup capture loop_simple capture 0 "" /usr/sbin/t23-capture
+    [ -x /usr/sbin/t23-audiod ]      && spawn_sup audiod  loop_simple audiod  0 "" /usr/sbin/t23-audiod
+    [ -x /usr/sbin/vf-rtspd ]        && spawn_sup rtspd   loop_simple rtspd   0 "" /usr/sbin/vf-rtspd
+    [ -x /usr/sbin/onvifd ]          && spawn_sup onvifd  loop_simple onvifd  0 "" /usr/sbin/onvifd
+    [ -x /usr/sbin/t23-netmgr ]      && spawn_sup netmgr  loop_simple netmgr  0 "" /usr/sbin/t23-netmgr
+    [ -x /usr/sbin/cctv-mediad ]     && spawn_sup mediad  loop_mediad
+    [ -x /usr/sbin/cctv-tlsd ]       && spawn_sup tlsd    loop_tlsd
+    [ -x /usr/sbin/dropbear ]        && spawn_sup ssh     loop_ssh
+    [ -x /usr/sbin/cctv-fusslink ]   && spawn_sup fusslink loop_fusslink
+    echo "[supervise] all supervisors started"
+    ;;
+  stop-ota)
+    stop_supervisors
+    ;;
+  stop)
+    stop_supervisors
+    killall t23-capture t23-audiod t23-qrsetup openimp-tuningd vf-rtspd onvifd cctv-mediad cctv-tlsd cctv-fusslink t23-netmgr dropbear wpa_supplicant udhcpc svlogd 2>/dev/null || true
+    # Keep hardware watchdog fed during shutdown once onvifd releases /dev/watchdog
+    if [ -c /dev/watchdog ] && ! pidof watchdog >/dev/null 2>&1; then
+      /sbin/watchdog -t 5 -T 60 /dev/watchdog 2>/dev/null || true
+    fi
+    rm -f "$OTA_FLAG"
+    ;;
+  status)
+    for b in openimp-tuningd t23-capture t23-audiod vf-rtspd onvifd t23-netmgr cctv-mediad cctv-tlsd dropbear cctv-fusslink; do
+      pids=$(pidof "$b" 2>/dev/null || true)
+      printf '%-16s %s\n' "$b" "${pids:-stopped}"
+    done
+    ;;
+  *)
+    echo "Usage: $0 {start|stop|stop-ota|status}" >&2
+    exit 2
+    ;;
+esac
+exit 0

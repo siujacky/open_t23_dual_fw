@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// VStarcam / VeePai O-KAM QC6 (VP080S-JB7A2-XJG, Ingenic T23N Dual-Lens, AIC8800DC USB, TMI8150B I2C PTZ)
+// Per-board GPIO & bit-banged I2C-2 definitions (for Linux 4.4+ DT builds; 3.10 uses thingino.json / module params).
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/pinctrl/ingenic-pinctrl.h>
+
+&msc0 {
+	ingenic,cd-gpios = <&gpb 27 GPIO_ACTIVE_LOW INGENIC_GPIO_PULLUP>;
+};
+
+/ {
+	i2c_motor: i2c-gpio-2 {
+		compatible = "i2c-gpio";
+		sda-gpios = <&gpb 20 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>; /* GPIO 52 */
+		scl-gpios = <&gpb 21 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>; /* GPIO 53 */
+		i2c-gpio,delay-us = <5>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		label = "gpio-keys";
+
+		reset {
+			label = "reset";
+			linux,code = <KEY_ENTER>;
+			gpios = <&gpa 6 GPIO_ACTIVE_LOW INGENIC_GPIO_PULLUP>;
+		};
+	};
+};

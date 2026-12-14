@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>open-t23-dual OpenAPI 3.0.3 Docs</title>
+<style>
+:root{color-scheme:light dark;--bg:#F2F2F7;--card:#FFFFFF;--fill:#E9E9EE;--text:#1C1C1E;--sub:#6E6E73;--sep:rgba(60,60,67,.2);--accent:#0071E3;--get:#1E7A35;--post:#B25000;--ws:#5E5CE6;--code:#F2F2F7}
+@media (prefers-color-scheme:dark){:root{--bg:#000000;--card:#1C1C1E;--fill:#2C2C2E;--text:#F5F5F7;--sub:#98989F;--sep:rgba(84,84,88,.55);--accent:#2997FF;--get:#30D158;--post:#FF9F0A;--ws:#8E8CFF;--code:#0E0E10}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif}
+main{max-width:960px;margin:0 auto;padding:24px 16px 48px}
+h1{margin:0 0 6px;font-size:26px}
+.sub{color:var(--sub);margin:0 0 16px;white-space:pre-line}
+.bar{display:flex;flex-wrap:wrap;gap:10px;margin:0 0 18px;align-items:center}
+input[type=search],input.fval,select.fval{padding:8px 10px;border-radius:8px;border:1px solid var(--sep);background:var(--card);color:var(--text);font:inherit}
+input[type=search]{flex:1;min-width:200px;padding:9px 12px;border-radius:10px}
+.btn{display:inline-flex;align-items:center;padding:8px 14px;border-radius:10px;border:0;background:var(--accent);color:#fff;font:600 14px/1.2 inherit;cursor:pointer;text-decoration:none}
+.btn.sec{background:var(--fill);color:var(--text)}
+.btn:disabled{opacity:.5;cursor:default}
+.tag{margin:22px 0 8px;font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--sub)}
+.ep{background:var(--card);border-radius:12px;margin-bottom:10px;overflow:hidden;border:1px solid var(--sep)}
+.ep summary{display:flex;align-items:center;gap:10px;padding:11px 14px;cursor:pointer;list-style:none}
+.ep summary::-webkit-details-marker{display:none}
+.m{font:700 12px/1 ui-monospace,Consolas,monospace;padding:4px 8px;border-radius:6px;color:#fff;min-width:48px;text-align:center}
+.m.get{background:var(--get)}.m.post{background:var(--post)}.m.ws{background:var(--ws)}
+.path{font:600 14px/1.3 ui-monospace,Consolas,monospace}
+.sum{color:var(--sub);font-size:13.5px;margin-left:auto;text-align:right}
+.body{padding:0 14px 14px;border-top:1px solid var(--sep)}
+.kv{margin:10px 0 4px;font-size:12.5px;font-weight:700;color:var(--sub);text-transform:uppercase}
+pre{margin:6px 0 0;padding:10px 12px;border-radius:8px;background:var(--code);font:12px/1.45 ui-monospace,Consolas,monospace;overflow:auto;max-height:300px;white-space:pre-wrap;overflow-wrap:anywhere}
+.pform{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:8px;margin-top:8px}
+.pfield{display:flex;flex-direction:column;gap:3px;font-size:12.5px;color:var(--sub)}
+.pfield label{font-weight:600;color:var(--text)}
+.err{color:#FF6961;font-weight:600}
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">open-t23-dual OpenAPI 3.0.3</h1>
+  <p class="sub" id="desc">Loading /openapi.json…</p>
+  <div class="bar">
+    <input type="search" id="q" placeholder="Filter endpoints, methods, parameters, or descriptions…" aria-label="Filter endpoints">
+    <a class="btn sec" href="/">← Camera UI</a>
+    <a class="btn sec" href="/openapi.json" download="openapi.json">Download openapi.json</a>
+    <button type="button" class="btn sec" id="raw_btn">Show Raw JSON</button>
+  </div>
+  <pre id="raw_box" hidden></pre>
+  <div id="list"></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const VALID_METHODS = new Set(['get', 'post', 'put', 'patch', 'delete', 'head', 'options', 'trace']);
+const NO_POST_TRY = new Set(['/api/reboot', '/api/factory-reset', '/api/import', '/api/ota/upload', '/api/unadopt', '/api/adopt', '/api/setup']);
+let specData = null, trySeq = 0;
+
+function resolveRef(ptr) {
+  if (!specData || typeof ptr !== 'string' || !ptr.startsWith('#/')) return null;
+  let cur = specData;
+  for (const part of ptr.slice(2).split('/')) {
+    const k = part.replace(/~1/g, '/').replace(/~0/g, '~');
+    if (cur && Object.prototype.hasOwnProperty.call(cur, k)) cur = cur[k];
+    else return null;
+  }
+  return cur;
+}
+
+function expandRefs(val, seen) {
+  if (val == null || typeof val !== 'object') return val;
+  if (Array.isArray(val)) return val.map(x => expandRefs(x, seen));
+  if (typeof val.$ref === 'string' && val.$ref.startsWith('#/')) {
+    const ref = val.$ref;
+    if (seen.has(ref)) return { $ref: ref };
+    const target = resolveRef(ref);
+    if (!target) return val;
+    const next = new Set(seen); next.add(ref);
+    return expandRefs(target, next);
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(val)) out[k] = expandRefs(v, seen);
+  return out;
+}
+
+function opHaystack(mUp, path, tag, op, params, reqBody) {
+  const parts = [mUp, path, tag, op.summary || '', op.description || ''];
+  if (Array.isArray(params)) for (const p of params) if (p && p.name) parts.push(p.name, p.description || '');
+  const form = reqBody && reqBody.content && reqBody.content['application/x-www-form-urlencoded'];
+  const props = form && form.schema && form.schema.properties;
+  if (props) for (const [k, v] of Object.entries(props)) parts.push(k, (v && v.description) || '');
+  return parts.join(' ').toLowerCase();
+}
+
+function render(filter) {
+  const box = $('list');
+  if (!specData || !specData.paths) { box.textContent = ''; return; }
+  const q = (filter || '').trim().toLowerCase();
+  const groups = {};
+  for (const [path, ops] of Object.entries(specData.paths)) {
+    if (!ops || typeof ops !== 'object') continue;
+    for (const [method, op] of Object.entries(ops)) {
+      const mLow = method.toLowerCase();
+      if (!VALID_METHODS.has(mLow) || !op || typeof op !== 'object') continue;
+      const mUp = path.startsWith('/ws/') ? 'WS' : mLow.toUpperCase();
+      const tag = (op.tags && op.tags[0]) || 'General';
+      const params = op.parameters ? expandRefs(op.parameters, new Set()) : null;
+      const reqBody = op.requestBody ? expandRefs(op.requestBody, new Set()) : null;
+      const responses = expandRefs(op.responses || {}, new Set());
+      const hay = opHaystack(mUp, path, tag, op, params, reqBody);
+      if (q && hay.indexOf(q) < 0) continue;
+      (groups[tag] = groups[tag] || []).push({ path, method: mLow, mUp, op, params, reqBody, responses });
+    }
+  }
+  let html = '';
+  for (const [tag, items] of Object.entries(groups)) {
+    html += '<h2 class="tag">' + esc(tag) + ' (' + items.length + ')</h2>';
+    for (const it of items) {
+      const cls = it.mUp === 'WS' ? 'ws' : it.method;
+      const eid = 'try_' + (++trySeq);
+      const canTryGet = it.mUp === 'GET' && !it.path.endsWith('.jpg') && it.path !== '/api/export';
+      const formSchema = it.mUp === 'POST' && !NO_POST_TRY.has(it.path) &&
+        it.reqBody && it.reqBody.content && it.reqBody.content['application/x-www-form-urlencoded'] &&
+        it.reqBody.content['application/x-www-form-urlencoded'].schema;
+      html += '<details class="ep"><summary><span class="m ' + esc(cls) + '">' + esc(it.mUp) + '</span>' +
+        '<span class="path">' + esc(it.path) + '</span><span class="sum">' + esc(it.op.summary || '') + '</span></summary><div class="body">';
+      if (it.op.description) {
+        html += '<p class="sub" style="margin:10px 0 4px">' + esc(it.op.description) + '</p>';
+      }
+      if (it.params && it.params.length) {
+        html += '<div class="kv">Parameters</div><pre>' + esc(JSON.stringify(it.params, null, 2)) + '</pre>';
+      }
+      if (it.reqBody) {
+        html += '<div class="kv">Request Body</div><pre>' + esc(JSON.stringify(it.reqBody, null, 2)) + '</pre>';
+      }
+      html += '<div class="kv">Responses</div><pre>' + esc(JSON.stringify(it.responses, null, 2)) + '</pre>';
+      if (canTryGet) {
+        html += '<div style="margin-top:10px"><button type="button" class="btn sec try-get" data-path="' + esc(it.path) + '" data-out="' + esc(eid) + '">Try GET ' + esc(it.path) + '</button><pre id="' + esc(eid) + '" hidden></pre></div>';
+      } else if (formSchema && formSchema.properties) {
+        const reqSet = new Set(formSchema.required || []);
+        const fid = 'form_' + trySeq;
+        html += '<form class="try-post-form" id="' + esc(fid) + '" data-path="' + esc(it.path) + '" data-out="' + esc(eid) + '" style="margin-top:10px"><div class="pform">';
+        for (const [k, prop] of Object.entries(formSchema.properties)) {
+          const reqMark = reqSet.has(k) ? ' *' : '';
+          html += '<div class="pfield"><label>' + esc(k + reqMark) + '</label>';
+          if (prop && Array.isArray(prop.enum)) {
+            html += '<select class="fval" name="' + esc(k) + '"><option value="">(omit)</option>' +
+              prop.enum.map(v => '<option value="' + esc(v) + '">' + esc(v) + '</option>').join('') + '</select>';
+          } else {
+            html += '<input class="fval" name="' + esc(k) + '" placeholder="' + esc((prop && (prop.description || prop.type)) || '') + '">';
+          }
+          html += '</div>';
+        }
+        html += '</div><div style="margin-top:10px"><button type="submit" class="btn sec">Try POST ' + esc(it.path) + '</button></div><pre id="' + esc(eid) + '" hidden></pre></form>';
+      }
+      html += '</div></details>';
+    }
+  }
+  box.innerHTML = html || '<p class="sub">No endpoints match that filter.</p>';
+  box.querySelectorAll('.try-get').forEach(btn => {
+    btn.onclick = async () => {
+      if (btn.disabled) return;
+      btn.disabled = true;
+      const out = $(btn.dataset.out);
+      out.hidden = false; out.textContent = 'Requesting…';
+      try {
+        const opts = { cache: 'no-store' };
+        if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) opts.signal = AbortSignal.timeout(8000);
+        const r = await fetch(btn.dataset.path, opts);
+        const txt = await r.text();
+        let pretty = txt;
+        try { pretty = JSON.stringify(JSON.parse(txt), null, 2); } catch (e) {}
+        out.textContent = 'HTTP ' + r.status + '\n' + pretty;
+      } catch (e) { out.textContent = 'Error: ' + (e && e.message ? e.message : String(e)); }
+      finally { btn.disabled = false; }
+    };
+  });
+  box.querySelectorAll('.try-post-form').forEach(form => {
+    form.onsubmit = async ev => {
+      ev.preventDefault();
+      const btn = form.querySelector('button[type=submit]');
+      if (btn.disabled) return;
+      btn.disabled = true;
+      const out = $(form.dataset.out);
+      out.hidden = false; out.textContent = 'Sending POST…';
+      const body = new URLSearchParams();
+      for (const el of form.querySelectorAll('.fval')) {
+        if (el.value !== '') body.append(el.name, el.value);
+      }
+      try {
+        const opts = {
+          method: 'POST',
+          cache: 'no-store',
+          headers: { 'X-CCTV-Request': '1', 'Content-Type': 'application/x-www-form-urlencoded' },
+          body,
+        };
+        if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) opts.signal = AbortSignal.timeout(8000);
+        const r = await fetch(form.dataset.path, opts);
+        const txt = await r.text();
+        let pretty = txt;
+        try { pretty = JSON.stringify(JSON.parse(txt), null, 2); } catch (e) {}
+        out.textContent = 'HTTP ' + r.status + '\n' + pretty;
+      } catch (e) { out.textContent = 'Error: ' + (e && e.message ? e.message : String(e)); }
+      finally { btn.disabled = false; }
+    };
+  });
+}
+$('q').oninput = () => render($('q').value);
+$('raw_btn').onclick = () => {
+  const rb = $('raw_box');
+  rb.hidden = !rb.hidden;
+  $('raw_btn').textContent = rb.hidden ? 'Show Raw JSON' : 'Hide Raw JSON';
+};
+fetch('/openapi.json', { cache: 'no-store' })
+  .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+  .then(spec => {
+    specData = spec;
+    $('title').textContent = (spec.info && spec.info.title) ? spec.info.title : 'open-t23-dual OpenAPI 3.0.3';
+    $('desc').textContent = (spec.info && spec.info.description) ? spec.info.description : '';
+    $('raw_box').textContent = JSON.stringify(spec, null, 2);
+    render('');
+  })
+  .catch(err => {
+    $('desc').className = 'err';
+    $('desc').textContent = 'Failed to load /openapi.json: ' + (err && err.message ? err.message : String(err));
+  });
+</script>
+</body>
+</html>

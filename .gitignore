@@ -1,0 +1,32 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Build artifacts & packed firmware images (rebuilt locally from owner's dump)
+build/
+release/
+extracted/
+sd_card_ready/
+
+# Local dumps, backups, logs, private CVD packages & secrets (NEVER commit!)
+certcc_submission/
+AI_PLAYBOOK_CERTCC_SUBMISSION.md
+*.rom
+*.bin
+*.sqsh
+*.squashfs
+*.log
+*.pem
+*.key
+*.crt
+*.pub
+authorized_keys
+backup_stock_*
+.env
+*.tmp
+*.bak
+*.swp
+.DS_Store
+Thumbs.db

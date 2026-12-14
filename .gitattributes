@@ -1,0 +1,26 @@
+# Enforce UNIX LF line endings across all source, scripts, and overlay files
+* text=auto eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.html text eol=lf
+*.json text eol=lf
+*.patch text eol=lf
+*.conf text eol=lf
+*.dtsi text eol=lf
+overlay/etc/** text eol=lf
+overlay/usr/sbin/** text eol=lf
+
+# Binary assets
+*.ulaw binary
+*.bin binary
+*.ko binary
+*.sqsh binary
+*.zip binary
+*.lz4 binary
+*.cpio binary
+*.png binary
+*.jpg binary
